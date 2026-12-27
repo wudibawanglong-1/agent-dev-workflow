@@ -1,10 +1,10 @@
-# `/req` 交付契约与本地配置参考
+# `/flow` 交付契约与本地配置参考
 
 按需读取：仅在初始化本地配置、核对 `lark-cli` 参数或对接项目适配器时查阅。
 
 ## 1. 本地配置文件 Schema
 
-默认路径：`${REQ_CONFIG:-~/.config/agent-req/feishu.json}`（建议权限 `chmod 600`）。**仅存静态坐标与本地适配器映射，严禁写入需求运行态。**
+默认路径：`${FLOW_CONFIG:-~/.config/agent-flow/feishu.json}`（未设置且不存在时回退读取 `~/.config/agent-req/feishu.json`，建议权限 `chmod 600`）。**仅存静态坐标与本地适配器映射，严禁写入需求运行态。**
 
 ```json
 {
@@ -24,7 +24,7 @@
     "monthly": "<view_id>"
   },
   "adapters": {
-    "test_dir_root": "/tmp/req-test",
+    "test_dir_root": "/tmp/flow-test",
     "deploy_test_cmd": "<optional path to 3-action deploy-test CLI>",
     "preflight_cmd": "<optional 0-token test-env preflight command>",
     "context_pack_cmd": "<optional test context-pack command>",
@@ -46,7 +46,7 @@
 | `req_id` | Text | 需求/单据编号（多阶段分卷可共享同一 `req_id`） |
 | `title` | Text | 交付单元短标题 |
 | `status` | SingleSelect | `DESIGN` \| `READY` \| `DELIVERING` \| `TESTING` \| `RELEASED` \| `CLOSED` \| `CANCELLED`（写入传单元素数组如 `["READY"]`） |
-| `workspace_url` | URL / Text | `活跃需求/<deliverable_id> <title>` Wiki 节点链接 |
+| `workspace_url` | URL / Text | `活跃需求/<deliverable_id> <title>` Wiki 节点纯文本 URL（`https://...`，**严禁**写入 Markdown `[url](url)` 链接） |
 | `impl_ref` | Text | 已确认封板的实施方案链接与修订号（如 `<url> @rev:<revision_id>`） |
 | `targets` | Text | 目标仓库/分支/已验 SHA（如 `repo-a@feat/xxx (abc1234)`） |
 | `blocker` | Text | 命中 4 类停机条件时写入 `[类型] 原因｜下一步`；恢复推进时传 `null` 清空 |
@@ -64,10 +64,10 @@ lark-cli base +record-list \
   --filter-json '{"logic":"and","conditions":[["deliverable_id","==","<deliverable_id>"]]}' \
   --json --as user
 
-# 2) 新增 / 更新台账行（SingleSelect 用 ["VALUE"]，清空单元格用 null）
+# 2) 新增 / 更新台账行（SingleSelect 用 ["VALUE"]，清空单元格用 null；workspace_url 必须写纯文本 https://... URL，严禁 Markdown [url](url)）
 lark-cli base +record-batch-create \
   --base-token "$BASE_TOKEN" --table-id "$TABLE_ID" \
-  --json '{"create_records":[{"deliverable_id":"<id>","req_id":"<req_id>","title":"<title>","status":["DESIGN"],"workspace_url":"<url>"}]}' \
+  --json '{"create_records":[{"deliverable_id":"<id>","req_id":"<req_id>","title":"<title>","status":["DESIGN"],"workspace_url":"https://<your-tenant>.feishu.cn/wiki/<node_token>"}]}' \
   --as user
 
 lark-cli base +record-batch-update \
@@ -86,7 +86,7 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 
 ## 4. 轻量化下游交接契约与 `deploy_test` 插槽
 
-下游技能无需感知 `/req` 存在；`/req` 仅在调用边界按以下概念契约收发上下文：
+下游技能无需感知 `/flow` 存在；`/flow` 仅在调用边界按以下概念契约收发上下文：
 
 - **Inputs**：`deliverable_id`、`sources`（PRD / `impl_ref`）、`targets`（repo/branch/SHA）、`constraints`（不可越界约束）、`artifacts`（如 `<test_dir_root>/<deliverable_id>/{context-pack.md,matrix.md}`）。
 - **Outputs**：结论枚举 `PASS | FAIL | BLOCKED | SKIPPED`、已验证 `SHA/image`、证据链接/报告路径、未闭项清单。
@@ -98,3 +98,5 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 | `submit` | 白名单校验目标服务/任务；硬锁定目标分支为 `test`；校验特性提交已是 `test` 祖先；硬拒绝任何 `prod` 请求 |
 | `status` | 查询并返回当前部署/流水线状态（仅作过程观测，不作为发布完成凭证） |
 | `verify-rollout` | 实时查询测试环境运行镜像/SHA 并与 `targets` 比对，未匹配则不得进入 L2 PASS 或 `TESTING` |
+
+> **可选事件通知**：若本机已安装 `dev-flywheel`，`/flow deliver` 在达成提测里程碑（`TESTING`）、命中决策熔断或执行阻塞（`BLOCKED`）时，可调用 `dev-flywheel notify-event --title "<标题>" --status <ok|warn|error> --deliverable "<deliverable_id>" --body "<摘要>"` 发送本人私聊提醒。

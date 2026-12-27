@@ -3,7 +3,7 @@
   "repo": "wudibawanglong-1/agent-dev-workflow",
   "profiles": {
     "design": ["prd-to-design", "design-doc-impl", "design-doc-spec", "grilling", "codebase-design"],
-    "delivery": ["orchestrator", "review-loop", "agy", "gpt"],
+    "delivery": ["flow", "orchestrator", "review-loop", "agy", "gpt"],
     "qa": ["gen-test-case", "review-loop"],
     "flywheel": ["skill-retro"],
     "extras": ["find-class", "gen-workspace"]
@@ -37,6 +37,12 @@
       "source": "skills/engineering/codebase-design",
       "targets": [".agents/skills/codebase-design"],
       "category": "design",
+      "evaluate": true
+    },
+    "flow": {
+      "source": "skills/workflow/flow",
+      "targets": [".agents/skills/flow"],
+      "category": "delivery",
       "evaluate": true
     },
     "orchestrator": {

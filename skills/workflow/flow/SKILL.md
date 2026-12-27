@@ -1,47 +1,47 @@
 ---
-name: req
-description: 需求全生命周期极薄元控门面（轻 harness、重模型）：围绕飞书多维表格粗粒度台账与个人知识库目录，以 `/req new`、`/req deliver`、`/req close` 三个幂等命令串联设计（`prd-to-design`）、编码交付（`orchestrator`）、用例/上线文档、L1/L2 验收、测试环境部署插槽与上线归档；仅 `/req` 写台账，下游技能保持 100% 独立无耦合。
+name: flow
+description: 需求全生命周期极薄元控门面（轻 harness、重模型）：围绕飞书多维表格粗粒度台账与个人知识库目录，以 `/flow new`、`/flow deliver`、`/flow close` 三个幂等命令串联设计（`prd-to-design`）、编码交付（`orchestrator`）、用例/上线文档、L1/L2 验收、测试环境部署插槽与上线归档；仅 `/flow` 写台账，下游技能保持 100% 独立无耦合。
 argument-hint: "new <PRD链接或主题> [deliverable_id] | deliver <deliverable_id> | close <deliverable_id>"
 metadata:
   author: zsy
   version: '2.0.0'
 ---
 
-# 需求全生命周期门面（`req`）
+# 需求全生命周期门面（`flow`）
 
-定位为**无状态生命周期门面**，而非大一统编排器。读取本地静态坐标配置 `${REQ_CONFIG:-~/.config/agent-req/feishu.json}`（Schema、列定义、`lark-cli` 约定与适配器插槽见 [`references/delivery-contract.md`](references/delivery-contract.md)）。
+定位为**无状态生命周期门面**，而非大一统编排器。读取本地静态坐标配置 `${FLOW_CONFIG:-~/.config/agent-flow/feishu.json}`（不存在时回退至 `~/.config/agent-req/feishu.json`；Schema、列定义、`lark-cli` 约定与适配器插槽见 [`references/delivery-contract.md`](references/delivery-contract.md)）。
 
 ## 硬不变量（反单体、单一事实源）
 
-1. **台账唯一写者**：只有 `/req` 读写飞书多维表格台账；所有下游技能（`prd-to-design`、`orchestrator`、`gen-test-case` 及本地配置的上线文档 / L1 / L2 / 发布观测技能）保持 **100% 独立可单跑、零台账钩子**。
+1. **台账唯一写者**：只有 `/flow` 读写飞书多维表格台账；所有下游技能（`prd-to-design`、`orchestrator`、`gen-test-case` 及本地配置的上线文档 / L1 / L2 / 发布观测技能）保持 **100% 独立可单跑、零台账钩子**。
 2. **每类事实唯一 SSOT**：飞书 = 需求索引与面向人文档；Git = 代码/分支/SHA；Surefire/JSONL = 测试结果；实时发布校验 = 测试环境已部署镜像；观测系统 = 线上发布观测。**严禁**把细粒度编码批次状态或会话 ID 镜像进飞书台账。
 3. **直调 `lark-cli` 与幂等写入**：直接调用 `lark-cli`（统一 `--as user`，校验返回 `ok == true`），不引入重型 Python 状态机。飞书 Base **不是分布式锁**（保持单仓单分支单主控，禁止在 Base 自建租约）；Wiki 与 Base 写操作非原子，统一先按 `deliverable_id` 查询再创建/复用。
 4. **交付粒度 = 独立发版边界**：1 行台账 = 1 个独立发版交付单元（`deliverable_id`）；同批一起发的多仓共享 1 行，独立发版的分卷拆为多行。
 
 ---
 
-## 命令 1：`/req new <PRD URL or topic> [deliverable_id]`
+## 命令 1：`/flow new <PRD URL or topic> [deliverable_id]`
 
 设计窗口入口：初始化或复用需求目录与台账行，原地衔接 `prd-to-design`。
 
-1. **读取配置与幂等定位**：读取 `${REQ_CONFIG:-~/.config/agent-req/feishu.json}`。未传 `deliverable_id` 时从 PRD/主题生成简短稳定 ID（如 `<req_id>` 或 `<req_id>-part-a`）。先在 Base 按 `deliverable_id` 查询并在 `active_folder_node_token`（`活跃需求`）下列子节点匹配：已存在则复用，绝不重复建行或建目录。
-2. **初始化节点与台账**：不存在时在 `活跃需求` 下创建 Wiki 目录节点 `<deliverable_id> <title>`，并在 Base 新增行：`deliverable_id`、`req_id`、`title`、`status=["DESIGN"]`、`workspace_url=<新节点URL>`。
+1. **读取配置与幂等定位**：读取 `${FLOW_CONFIG:-~/.config/agent-flow/feishu.json}`（若未设置且不存在，则回退读取 `~/.config/agent-req/feishu.json`）。未传 `deliverable_id` 时从 PRD/主题生成简短稳定 ID（如 `<req_id>` 或 `<req_id>-part-a`）。先在 Base 按 `deliverable_id` 查询并在 `active_folder_node_token`（`活跃需求`）下列子节点匹配：已存在则复用，绝不重复建行或建目录。
+2. **初始化节点与台账**：不存在时在 `活跃需求` 下创建 Wiki 目录节点 `<deliverable_id> <title>`，并在 Base 新增行：`deliverable_id`、`req_id`、`title`、`status=["DESIGN"]`、`workspace_url=<新节点纯文本 https://... URL>`（**严禁**写入 Markdown `[url](url)` 链接）。
 3. **原地交接设计**：直接在当前交互窗口进入 `prd-to-design`（**零嵌套、不开额外套壳层**），全程由 `prd-to-design` 自行维护其只读摸底、澄清、双审与封板流程。
 4. **封板落账**：用户确认设计封板后，核验 `技术实施方案`（及可选 `技术评审稿`）位于 `workspace_url` 下，读取实施方案当前 `revision_id`，写回 Base：`impl_ref="<impl_url> @rev:<revision_id>"`、`status=["READY"]`、清空 `blocker`（`null`），并输出一行交接指令：
    ```text
-   /req deliver <deliverable_id>
+   /flow deliver <deliverable_id>
    ```
 
 ---
 
-## 命令 2：`/req deliver <deliverable_id>`
+## 命令 2：`/flow deliver <deliverable_id>`
 
-交付窗口入口（**幂等对账续跑**，不另设 `/req resume`）：每次调用都先以真实世界对账，再沿前置条件清单自动推进，直到提测绿灯或命中 4 类停机条件之一。
+交付窗口入口（**幂等对账续跑**，不另设 `/flow resume`）：每次调用都先以真实世界对账，再沿前置条件清单自动推进，直到提测绿灯或命中 4 类停机条件之一。
 
 ### 2.1 启动对账与版本安全门禁
 
 1. 读取配置与 Base 行（校验行存在、`impl_ref` 非空；若状态已是 `CLOSED`/`CANCELLED` 则停止确认）。
-2. **外部真相对账**：核对 Git 分支/worktree/`HEAD`/远端 push 状态、现有测试目录产物（`<test_dir_root>/<deliverable_id>/`，`test_dir_root` 默认 `/tmp/req-test` 或取自配置 `adapters.test_dir_root`），以及 `preflight_cmd` 可用性，跳过已满足且 SHA 一致的步骤。
+2. **外部真相对账**：核对 Git 分支/worktree/`HEAD`/远端 push 状态、现有测试目录产物（`<test_dir_root>/<deliverable_id>/`，`test_dir_root` 默认 `/tmp/flow-test` 或取自配置 `adapters.test_dir_root`），以及 `preflight_cmd` 可用性，跳过已满足且 SHA 一致的步骤。
 3. **实施稿修订安全门禁（防静默按未审版本编码）**：通过 `lark-cli docs +fetch` 拉取最新 `技术实施方案` 并比对 `revision_id` 与 Base `impl_ref`：
    - 修订号一致 → 直接继续；
    - 存在更新的 `revision_id` → 做语义 diff：仅措辞/排版微调则静默更新 `impl_ref` 后继续；若涉及外部契约、DB/索引、业务不变量或分期边界变更，立即停机交用户确认后再更新 `impl_ref`。
@@ -70,7 +70,7 @@ metadata:
 
 ### 2.3 四类精确停机条件
 
-命中任一条件立即停止自动推进，把 **`[类型] 具体原因｜下一步动作`** 写入 Base `blocker` 字段并向用户汇报（待解决后重跑 `/req deliver <deliverable_id>` 即可幂等续跑）：
+命中任一条件立即停止自动推进，把 **`[类型] 具体原因｜下一步动作`** 写入 Base `blocker` 字段并向用户汇报（待解决后重跑 `/flow deliver <deliverable_id>` 即可幂等续跑）：
 
 | 类型 | 触发条件 | 处置纪律 |
 |---|---|---|
@@ -81,7 +81,7 @@ metadata:
 
 ---
 
-## 命令 3：`/req close <deliverable_id>`
+## 命令 3：`/flow close <deliverable_id>`
 
 上线确认与归档收口：
 

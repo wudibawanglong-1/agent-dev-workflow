@@ -1,4 +1,4 @@
-"""Tests for F-01 (ORCH_METRICS_DB resolution & req stage) and F-02 (dev-flywheel notify-event CLI)."""
+"""Tests for F-01 (ORCH_METRICS_DB resolution & flow stage) and F-02 (dev-flywheel notify-event CLI)."""
 from __future__ import annotations
 
 import contextlib
@@ -161,8 +161,9 @@ class TestOrchMetricsDbResolution(unittest.TestCase):
 
 
 class TestStageBySkillAndDetection(unittest.TestCase):
-    def test_stage_by_skill_includes_req_and_preserves_existing(self) -> None:
-        self.assertEqual(STAGE_BY_SKILL["req"], "Delivery")
+    def test_stage_by_skill_includes_flow_and_preserves_existing(self) -> None:
+        self.assertEqual(STAGE_BY_SKILL["flow"], "Delivery")
+        self.assertNotIn("req", STAGE_BY_SKILL)
         expected_existing = {
             "prd-to-design": "Design",
             "design-doc-impl": "Design",
@@ -182,12 +183,12 @@ class TestStageBySkillAndDetection(unittest.TestCase):
             self.assertEqual(STAGE_BY_SKILL.get(skill), stage)
 
     def test_detect_stage_ordering_does_not_mask_downstream(self) -> None:
-        self.assertEqual(_detect_stage(["req"]), "Delivery")
-        self.assertEqual(_detect_stage(["req", "prd-to-design"]), "Design")
-        self.assertEqual(_detect_stage(["req", "orchestrator"]), "Implementation")
-        self.assertEqual(_detect_stage(["req", "integration-test"]), "Verification")
-        self.assertEqual(_detect_stage(["req", "review-loop"]), "Review")
-        self.assertEqual(_detect_stage(["req", "release-doc"]), "Release")
+        self.assertEqual(_detect_stage(["flow"]), "Delivery")
+        self.assertEqual(_detect_stage(["flow", "prd-to-design"]), "Design")
+        self.assertEqual(_detect_stage(["flow", "orchestrator"]), "Implementation")
+        self.assertEqual(_detect_stage(["flow", "integration-test"]), "Verification")
+        self.assertEqual(_detect_stage(["flow", "review-loop"]), "Review")
+        self.assertEqual(_detect_stage(["flow", "release-doc"]), "Release")
         self.assertEqual(_detect_stage(["unknown-skill"]), "General")
         self.assertEqual(_detect_stage([]), "General")
 

@@ -62,7 +62,7 @@ STAGE_BY_SKILL: Dict[str, str] = {
     "review-loop": "Review",
     "release-doc": "Release",
     "release-watch": "Release",
-    "req": "Delivery",
+    "flow": "Delivery",
 }
 
 
