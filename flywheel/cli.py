@@ -10,7 +10,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -19,13 +19,26 @@ if str(REPO_ROOT) not in sys.path:
 from flywheel.config import AppConfig, HOME, ensure_state_dirs, load_config
 from flywheel.evaluate import CodexIsolatedEvaluator
 from flywheel.gitops import create_proposal_pr, create_revert_pr, sync_from_origin
-from flywheel.notify import append_wiki_weekly_log, build_pr_card, build_status_card, send_personal_card
+from flywheel.notify import (
+    MAX_CARD_BYTES,
+    append_wiki_weekly_log,
+    build_pr_card,
+    build_status_card,
+    send_personal_card,
+)
+from flywheel.privacy import redact_text
 from flywheel.scan import check_dirty_repo, query_orch_telemetry, render_dossier, scan_incremental
 from flywheel.state import StateStore, now_iso
 from flywheel.watch import build_weekly_digest, evaluate_watches
 import install as installer
 
 SGT = timezone(timedelta(hours=8))
+EVENT_STATUS_STYLE: Dict[str, Tuple[str, str]] = {
+    "info": ("blue", "INFO"),
+    "ok": ("green", "OK"),
+    "warn": ("orange", "WARN"),
+    "error": ("red", "ERROR"),
+}
 HIGH_SIGNAL_FLAGS = frozenset({
     "shared_branch_ci_violation",
     "review_baseline_pollution",
@@ -243,6 +256,112 @@ def cmd_revert(args: argparse.Namespace) -> int:
     return 0 if res.ok else 1
 
 
+def _now_sgt() -> datetime:
+    return datetime.now(SGT)
+
+
+def _build_event_dedup_key(
+    *,
+    title: str,
+    status: str,
+    body: str,
+    deliverable: str = "",
+    now: Optional[datetime] = None,
+) -> str:
+    ts_bucket = (now or _now_sgt()).strftime("%Y%m%d%H%M")
+    has_deliverable = "1" if deliverable else "0"
+    digest_input = f"{has_deliverable}\x00{deliverable}\x00{title}\x00{body}"
+    digest = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:16]
+    safe_deliverable = redact_text(deliverable, max_chars=120) if deliverable else "none"
+    return f"event:{safe_deliverable}:{status}:{digest}:{ts_bucket}"
+
+
+def _event_card_bytes(card: Dict[str, object]) -> int:
+    return len((json.dumps(card, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def _build_bounded_event_card(
+    *,
+    title: str,
+    color: str,
+    tag: str,
+    deliverable: str,
+    body: str,
+) -> Dict[str, object]:
+    safe_title = redact_text(title, max_chars=120)
+    safe_deliverable = redact_text(deliverable, max_chars=120) if deliverable else ""
+    safe_body = redact_text(body, max_chars=2400)
+    metrics: List[Tuple[str, str]] = [("状态", tag)]
+    if safe_deliverable:
+        metrics.append(("交付单元", safe_deliverable))
+
+    def _make(body_slice: str) -> Dict[str, object]:
+        return build_status_card(
+            title=safe_title,
+            color=color,
+            tag=tag,
+            metrics=metrics,
+            body_md=body_slice or " ",
+            ref=safe_deliverable,
+        )
+
+    card = _make(safe_body)
+    if _event_card_bytes(card) <= MAX_CARD_BYTES:
+        return card
+
+    lo, hi = 0, len(safe_body)
+    best_card = _make("")
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = _make(safe_body[:mid])
+        if _event_card_bytes(cand) <= MAX_CARD_BYTES:
+            best_card = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_card
+
+
+def cmd_notify_event(args: argparse.Namespace) -> int:
+    title = (args.title or "").strip()
+    if not title:
+        print("notify-event: --title must be non-blank", file=sys.stderr)
+        return 2
+
+    status = args.status
+    color, tag = EVENT_STATUS_STYLE[status]
+    deliverable = (args.deliverable or "").strip()
+    safe_deliverable = redact_text(deliverable, max_chars=120) if deliverable else ""
+
+    card = _build_bounded_event_card(
+        title=title,
+        color=color,
+        tag=tag,
+        deliverable=deliverable,
+        body=args.body,
+    )
+
+    if args.dry_run:
+        print(json.dumps(card, ensure_ascii=False))
+        return 0
+
+    cfg = load_config()
+    dedup_key = _build_event_dedup_key(
+        title=title,
+        status=status,
+        body=args.body,
+        deliverable=deliverable,
+    )
+    ok, detail = send_personal_card(cfg, card, dedup_key, dry_run=False)
+    print(json.dumps({
+        "ok": ok,
+        "detail": detail,
+        "status": status,
+        "deliverable": safe_deliverable,
+    }, ensure_ascii=False))
+    return 0 if ok else 1
+
+
 def cmd_notify_test(args: argparse.Namespace) -> int:
     cfg = load_config()
     card = build_status_card(
@@ -419,6 +538,14 @@ def build_parser() -> argparse.ArgumentParser:
     np.add_argument("--deliver", action="store_true")
     np.add_argument("--nonce", default="v1")
     np.set_defaults(func=cmd_notify_test)
+
+    nep = sub.add_parser("notify-event", help="Send a personal Feishu event notification card")
+    nep.add_argument("--title", required=True, help="Card title (non-blank)")
+    nep.add_argument("--status", required=True, choices=("info", "ok", "warn", "error"), help="Event status")
+    nep.add_argument("--body", required=True, help="Markdown body content")
+    nep.add_argument("--deliverable", default="", help="Optional deliverable identifier")
+    nep.add_argument("--dry-run", action="store_true", help="Print redacted Card 2.0 JSON without sending")
+    nep.set_defaults(func=cmd_notify_event)
 
     lp = sub.add_parser("install-launchd", help="Install ultra-light weekly-only launchd schedule")
     lp.add_argument("--load", action="store_true")

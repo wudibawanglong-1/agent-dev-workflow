@@ -5,7 +5,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Set
+from typing import Dict, Optional, Set
 
 REPO_ROOT = Path(os.environ.get("DEV_WORKFLOW_REPO", Path(__file__).resolve().parent.parent)).resolve()
 HOME = Path.home()
@@ -21,7 +21,32 @@ LOGS_DIR = STATE_DIR / "logs"
 AGY_UI_BRAIN = HOME / ".gemini/antigravity/brain"
 AGY_CLI_BRAIN = HOME / ".gemini/antigravity-cli/brain"
 CODEX_SESSIONS = HOME / ".codex/sessions"
-ORCH_METRICS_DB = Path(os.environ.get("ORCH_METRICS_DB", "/tmp/orch-metrics.sqlite"))
+DEFAULT_ORCH_METRICS_SUBPATH = Path(".local/share/agent-orch/metrics.sqlite")
+LEGACY_ORCH_METRICS_DB = Path("/tmp/orch-metrics.sqlite")
+
+
+def resolve_orch_metrics_db(
+    *,
+    env_value: Optional[str] = None,
+    home: Optional[Path] = None,
+    legacy_path: Path = LEGACY_ORCH_METRICS_DB,
+) -> Path:
+    """Resolve orch-metrics SQLite path strictly read-only without write side-effects."""
+    raw = os.environ.get("ORCH_METRICS_DB", "") if env_value is None else env_value
+    raw = raw.strip()
+    if raw:
+        return Path(raw).expanduser()
+
+    base_home = Path.home() if home is None else home
+    default_path = base_home / DEFAULT_ORCH_METRICS_SUBPATH
+    if default_path.exists():
+        return default_path
+    if legacy_path.is_file():
+        return legacy_path
+    return default_path
+
+
+ORCH_METRICS_DB = resolve_orch_metrics_db()
 
 STAGE_BY_SKILL: Dict[str, str] = {
     "prd-to-design": "Design",
@@ -37,6 +62,7 @@ STAGE_BY_SKILL: Dict[str, str] = {
     "review-loop": "Review",
     "release-doc": "Release",
     "release-watch": "Release",
+    "req": "Delivery",
 }
 
 

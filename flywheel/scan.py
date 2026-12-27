@@ -20,6 +20,7 @@ from flywheel.config import (
     AppConfig,
     core_eval_skills,
     load_manifest,
+    resolve_orch_metrics_db,
 )
 from flywheel.privacy import redact_text
 from flywheel.state import StateStore
@@ -73,7 +74,14 @@ def _skill_content_hash(skill_name: str, repo_root: Path) -> Tuple[str, int, int
 
 def _detect_stage(skills: Sequence[str]) -> str:
     # Prefer the most downstream workflow stage present in the session
-    order = {"Design": 1, "Implementation": 2, "Verification": 3, "Review": 4, "Release": 5}
+    order = {
+        "Delivery": 1,
+        "Design": 2,
+        "Implementation": 3,
+        "Verification": 4,
+        "Review": 5,
+        "Release": 6,
+    }
     best = ""
     for s in skills:
         st = STAGE_BY_SKILL.get(s, "")
@@ -378,12 +386,13 @@ def scan_incremental(
     return ScanStats(checked_files=checked, parsed_files=parsed, combat_runs=combat, high_signal_runs=high_sig)
 
 
-def query_orch_telemetry(days: int = 7, db_path: Path = ORCH_METRICS_DB) -> Dict[str, Any]:
-    """Read optional existing /tmp/orch-metrics.sqlite summary without mutating it."""
-    if not db_path.is_file():
+def query_orch_telemetry(days: int = 7, db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read optional orch-metrics SQLite summary without mutating it."""
+    target = resolve_orch_metrics_db() if db_path is None else Path(db_path)
+    if not target.is_file():
         return {}
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT runner, COUNT(*) AS n, SUM(CASE WHEN exit_code=0 THEN 1 ELSE 0 END) AS ok, "
