@@ -1,0 +1,136 @@
+{
+  "version": 2,
+  "repo": "wudibawanglong-1/agent-dev-workflow",
+  "skills": {
+    "prd-to-design": {
+      "source": "skills/workflow/prd-to-design",
+      "targets": [".agents/skills/prd-to-design"],
+      "category": "workflow",
+      "evaluate": true
+    },
+    "design-doc-impl": {
+      "source": "skills/workflow/design-doc-impl",
+      "targets": [".agents/skills/design-doc-impl"],
+      "category": "workflow",
+      "evaluate": true
+    },
+    "design-doc-spec": {
+      "source": "skills/workflow/design-doc-spec",
+      "targets": [".agents/skills/design-doc-spec"],
+      "category": "workflow",
+      "evaluate": true
+    },
+    "orchestrator": {
+      "source": "skills/workflow/orchestrator",
+      "targets": [".agents/skills/orchestrator"],
+      "category": "workflow",
+      "evaluate": true
+    },
+    "review-loop": {
+      "source": "skills/workflow/review-loop",
+      "targets": [".gemini/config/skills/review-loop", ".agents/skills/review-loop"],
+      "category": "workflow",
+      "evaluate": true
+    },
+    "skill-retro": {
+      "source": "skills/workflow/skill-retro",
+      "targets": [".agents/skills/skill-retro"],
+      "category": "workflow",
+      "evaluate": false
+    },
+    "agy": {
+      "source": "skills/agents/agy",
+      "targets": [".agents/skills/agy"],
+      "category": "agents",
+      "evaluate": true
+    },
+    "gpt": {
+      "source": "skills/agents/gpt",
+      "targets": [".agents/skills/gpt"],
+      "category": "agents",
+      "evaluate": true
+    },
+    "grilling": {
+      "source": "skills/engineering/grilling",
+      "targets": [".agents/skills/grilling"],
+      "category": "engineering",
+      "evaluate": true
+    },
+    "codebase-design": {
+      "source": "skills/engineering/codebase-design",
+      "targets": [".agents/skills/codebase-design"],
+      "category": "engineering",
+      "evaluate": true
+    },
+    "find-class": {
+      "source": "skills/engineering/find-class",
+      "targets": [".codex/skills/find-class"],
+      "category": "engineering",
+      "evaluate": false
+    },
+    "gen-test-case": {
+      "source": "skills/engineering/gen-test-case",
+      "targets": [".codex/skills/gen-test-case"],
+      "category": "engineering",
+      "evaluate": false
+    },
+    "gen-workspace": {
+      "source": "skills/engineering/gen-workspace",
+      "targets": [".codex/skills/gen-workspace"],
+      "category": "engineering",
+      "evaluate": false
+    },
+    "gen-apifox-visualizer": {
+      "source": "skills/engineering/gen-apifox-visualizer",
+      "targets": [".codex/skills/gen-apifox-visualizer"],
+      "category": "engineering",
+      "evaluate": false
+    },
+    "agy-monthly-token-usage": {
+      "source": "skills/utilities/agy-monthly-token-usage",
+      "targets": [".codex/skills/agy-monthly-token-usage"],
+      "category": "utilities",
+      "evaluate": false
+    },
+    "aily-codex-reuse": {
+      "source": "skills/utilities/aily-codex-reuse",
+      "targets": [".codex/skills/aily-codex-reuse"],
+      "category": "utilities",
+      "evaluate": false
+    },
+    "meituan-coupon-helper-macos": {
+      "source": "skills/utilities/meituan-coupon-helper-macos",
+      "targets": [".codex/skills/meituan-coupon-helper-macos"],
+      "category": "utilities",
+      "evaluate": false
+    },
+    "week-report": {
+      "source": "skills/utilities/week-report",
+      "targets": [".codex/skills/week-report"],
+      "category": "utilities",
+      "evaluate": false
+    }
+  },
+  "tools": {
+    "review-loop": {
+      "source": "tools/review-loop",
+      "target": "tools/review-loop",
+      "bin_link": {
+        "source": "tools/review-loop/review_loop.py",
+        "target": ".local/bin/review-loop"
+      }
+    }
+  },
+  "rules": {
+    "gemini": {
+      "target": ".gemini/AGENTS.md",
+      "sources": ["rules/shared.md", "rules/gemini.md"],
+      "local_override": ".config/dev-flywheel/rules/gemini.local.md"
+    },
+    "codex": {
+      "target": ".codex/AGENTS.md",
+      "sources": ["rules/shared.md", "rules/codex.md"],
+      "local_override": ".config/dev-flywheel/rules/codex.local.md"
+    }
+  }
+}

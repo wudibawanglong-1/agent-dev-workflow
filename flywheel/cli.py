@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Unified CLI entry point for dev-flywheel (daily tick, weekly digest, dossier, sync, revert, launchd)."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Dict, List, Optional
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from flywheel.config import AppConfig, HOME, ensure_state_dirs, load_config
+from flywheel.evaluate import CodexIsolatedEvaluator
+from flywheel.gitops import create_proposal_pr, create_revert_pr, sync_from_origin
+from flywheel.notify import append_wiki_weekly_log, build_pr_card, build_status_card, send_personal_card
+from flywheel.scan import check_dirty_repo, query_orch_telemetry, render_dossier, scan_incremental
+from flywheel.state import StateStore, now_iso
+from flywheel.watch import build_weekly_digest, evaluate_watches
+import install as installer
+
+SGT = timezone(timedelta(hours=8))
+HIGH_SIGNAL_FLAGS = frozenset({
+    "shared_branch_ci_violation",
+    "review_baseline_pollution",
+    "sandbox_write_conflict",
+    "output_bloat_or_heavy_review",
+    "repeated_user_pushback",
+})
+
+
+def _acquire_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("w")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
+
+
+def _pick_candidates(store: StateStore, cfg: AppConfig) -> List[Dict]:
+    """Select settled high-signal combat runs that have not yet been evaluated."""
+    settle_cutoff = (datetime.now(SGT) - timedelta(minutes=cfg.idle_settle_minutes)).isoformat(timespec="seconds")
+    now = now_iso()
+    candidates: List[Dict] = []
+    for status in ("scanned", "retry"):
+        for r in store.list_runs(status=status, limit=100):
+            if status == "retry" and r.get("retry_at") and r["retry_at"] > now:
+                continue
+            if r.get("ended_at") and r["ended_at"] > settle_cutoff:
+                continue
+            sig = json.loads(r["signals_json"] or "{}")
+            flags = set(sig.get("flags") or [])
+            if flags & HIGH_SIGNAL_FLAGS:
+                candidates.append(r)
+            if len(candidates) >= cfg.max_daily_roots:
+                return candidates
+    return candidates
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    store = StateStore(cfg.db_path)
+    stats = scan_incremental(store, cfg, max_age_days=args.days, dry_run=args.dry_run)
+    print(json.dumps(stats.__dict__, ensure_ascii=False))
+    return 0
+
+
+def cmd_dossier(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    store = StateStore(cfg.db_path)
+    if args.refresh:
+        scan_incremental(store, cfg, max_age_days=args.days)
+
+    runs = []
+    title = "Skill Execution Dossier"
+    all_r = store.list_runs(limit=500)
+    if args.conv:
+        runs = [r for r in all_r if r["source_id"].startswith(args.conv)][:1]
+        title = f"Conversation Dossier ({args.conv[:8]})"
+    elif args.workflow:
+        runs = [r for r in all_r if args.workflow in (r.get("workflow_key") or "")]
+        title = f"Workflow Chain Dossier ({args.workflow})"
+    elif args.skill:
+        runs = [r for r in all_r if args.skill in (json.loads(r["signals_json"] or "{}").get("core_skills") or [])][: args.last]
+        title = f"Skill Dossier: {args.skill} (last {len(runs)})"
+    else:
+        runs = store.list_runs(status="scanned", limit=args.last) or all_r[: args.last]
+        title = f"Latest Combat Runs ({len(runs)})"
+
+    print(render_dossier(runs, redact=not args.raw, title=title))
+    return 0
+
+
+def cmd_tick(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    lock = _acquire_lock(cfg.state_dir / "tick.lock")
+    if lock is None:
+        print(json.dumps({"skipped": "lock_held"}))
+        return 0
+    try:
+        store = StateStore(cfg.db_path)
+        summary: Dict[str, object] = {"mode": args.mode, "dry_run": args.dry_run}
+
+        # 1. Lightweight PR sync (0-Token)
+        if args.mode == "sync":
+            if not store.list_proposals(status="pr_open", limit=1):
+                print(json.dumps({"mode": "sync", "skipped": "no_open_prs"}))
+                return 0
+        sync_res = sync_from_origin(cfg, store)
+        summary["sync"] = sync_res.status
+        if sync_res.status in {"blocked_dirty", "blocked_diverged"} and args.deliver:
+            key = f"sync:{sync_res.status}:{sync_res.synced_sha}"
+            if store.get_kv("last_sync_alert") != key:
+                card = build_status_card(
+                    title="[同步暂停] 本地存在未提交 Mode B 改动",
+                    color="orange",
+                    tag=sync_res.status,
+                    metrics=[("状态", sync_res.status), ("本地 SHA", sync_res.synced_sha[:8]), ("说明", sync_res.detail[:36])],
+                    body_md="检测到 `~/agent-dev-workflow` 存在未提交改动或分支分叉，后台已停手保护现场。\n请运行 `dev-flywheel dirty` 查看并手工整理后再 `dev-flywheel sync`。",
+                    ref="sync",
+                )
+                ok, _ = send_personal_card(cfg, card, key, dry_run=args.dry_run)
+                if ok and not args.dry_run:
+                    store.set_kv("last_sync_alert", key)
+        if args.mode == "sync":
+            print(json.dumps(summary, ensure_ascii=False))
+            return 0
+
+        # 2. 0-Token incremental scan
+        stats = scan_incremental(store, cfg, max_age_days=args.days, dry_run=args.dry_run)
+        summary["scan"] = stats.__dict__
+
+        # 3. Asynchronous Watch verdicts (immediate Feishu card on RED)
+        settled = evaluate_watches(cfg, store)
+        summary["watches_settled"] = settled
+        for item in settled:
+            if item["status"] == "red" and args.deliver:
+                card = build_status_card(
+                    title=f"[Watch 红灯] {item['target']} · {item['proposal_id']}",
+                    color="red",
+                    tag="回归告警",
+                    metrics=[("提案", item["proposal_id"]), ("目标", item["target"]), ("复现次数", str(item["verdict"]["recurrences"]))],
+                    body_md=f"合入后真实实战中目标问题再次复现。\n如需一键回滚，运行：`dev-flywheel revert {item['proposal_id']}`",
+                    ref=item["proposal_id"],
+                )
+                send_personal_card(cfg, card, f"watch-red:{item['proposal_id']}", dry_run=args.dry_run)
+
+        # 4. Daily isolated evaluation (strictly budget-capped; 0 tokens if no new candidates)
+        if args.mode == "daily":
+            cands = _pick_candidates(store, cfg)
+            summary["candidates"] = len(cands)
+            created_prs: List[str] = []
+            if cands and not args.no_eval:
+                evaluator = CodexIsolatedEvaluator(cfg, store)
+                for run in cands:
+                    sig = json.loads(run["signals_json"] or "{}")
+                    fp = hashlib.sha256(f"{run['stage']}:{','.join(sig.get('core_skills', []))}:{','.join(sig.get('flags', []))}".encode()).hexdigest()[:16]
+                    if store.active_or_cooling_proposal(fp):
+                        if not args.dry_run:
+                            store.mark_run_status(run["source"], run["source_id"], "evaluated", evaluated_cursor=json.loads(run["cursor_json"]).get("max_step", 0))
+                        continue
+                    dossier = render_dossier([run], redact=True, title=f"Daily Eval ({run['stage']})")
+                    ev = evaluator.evaluate(dossier)
+                    if not ev.ok:
+                        if not args.dry_run:
+                            retry_at = (datetime.now(SGT) + timedelta(hours=6)).isoformat(timespec="seconds")
+                            store.mark_run_status(run["source"], run["source_id"], "retry", retry_at=retry_at)
+                        continue
+                    if ev.decision == "propose":
+                        pid = store.next_proposal_id()
+                        pr = create_proposal_pr(cfg, pid, ev, dry_run=args.dry_run)
+                        if not args.dry_run:
+                            store.upsert_proposal({
+                                "id": pid, "fingerprint": fp, "run_ids": [run["source_id"]],
+                                "target": ev.target, "root_cause": ev.root_cause, "hypothesis": ev.hypothesis,
+                                "base_sha": pr.base_sha, "patch_hash": pr.patch_hash, "branch": pr.branch,
+                                "pr_number": pr.pr_number, "pr_url": pr.pr_url, "status": pr.status,
+                            })
+                        if pr.ok:
+                            created_prs.append(pid)
+                            if args.deliver:
+                                card = build_pr_card(
+                                    proposal_id=pid, target=ev.target, fix_layer=ev.fix_layer,
+                                    summary=ev.summary, hypothesis=ev.hypothesis, counter_risk=ev.counter_risk,
+                                    diff_stat=pr.diff_stat, pr_url=pr.pr_url,
+                                )
+                                send_personal_card(cfg, card, f"pr-open:{pid}", dry_run=args.dry_run)
+                    if not args.dry_run:
+                        store.mark_run_status(run["source"], run["source_id"], "evaluated", evaluated_cursor=json.loads(run["cursor_json"]).get("max_step", 0))
+            summary["created_prs"] = created_prs
+
+        # 5. Weekly governance digest (idempotent per ISO week; optional Feishu Wiki cloud persistence)
+        if args.mode == "weekly":
+            iso_week, card = build_weekly_digest(cfg, store)
+            sent_key = f"weekly_sent:{iso_week}"
+            if store.get_kv(sent_key) and not args.force:
+                summary["weekly"] = f"already_sent:{iso_week}"
+            else:
+                if args.deliver:
+                    ok, detail = send_personal_card(cfg, card, sent_key, dry_run=args.dry_run)
+                    wiki_ok, wiki_detail = (
+                        append_wiki_weekly_log(cfg, iso_week, card["header"]["title"]["content"], dry_run=args.dry_run)
+                        if cfg.feishu_wiki_doc
+                        else (False, "skipped")
+                    )
+                    summary["weekly"] = {"week": iso_week, "sent": ok, "detail": detail, "wiki": wiki_detail}
+                    if ok and not args.dry_run:
+                        store.set_kv(sent_key, now_iso())
+                else:
+                    summary["weekly"] = {"week": iso_week, "preview_title": card["header"]["title"]["content"]}
+
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+    finally:
+        lock.close()
+
+
+def cmd_sync(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    res = sync_from_origin(cfg, StateStore(cfg.db_path))
+    print(json.dumps(res.__dict__, ensure_ascii=False))
+    return 0 if res.status in {"up_to_date", "synced"} else 1
+
+
+def cmd_revert(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    res = create_revert_pr(cfg, StateStore(cfg.db_path), args.proposal_id, dry_run=args.dry_run)
+    print(json.dumps(res.__dict__, ensure_ascii=False))
+    return 0 if res.ok else 1
+
+
+def cmd_notify_test(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    card = build_status_card(
+        title="dev-flywheel 飞书个人通道连通性验证",
+        color="green",
+        tag="自检通过",
+        metrics=[("通道", "lark-cli --as bot"), ("对象", "本人私聊"), ("隔离", "禁业务群")],
+        body_md="已验证 `lark-cli --as bot --user-id` 本人私聊卡片通路正常。\n后续待审批 PR、Watch 红灯与周度大盘将仅投递至本会话。",
+        ref="self-test",
+    )
+    ok, detail = send_personal_card(cfg, card, f"self-test:{args.nonce}", dry_run=not args.deliver)
+    print(json.dumps({"ok": ok, "detail": detail, "delivered": args.deliver}, ensure_ascii=False))
+    return 0 if ok else 1
+
+
+def cmd_install_launchd(args: argparse.Namespace) -> int:
+    """Install ultra-light weekly-only LaunchAgent by default (1 wakeup/week, near-zero battery impact)."""
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    la_dir = HOME / "Library/LaunchAgents"
+    la_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = str(HOME / ".local/bin/dev-flywheel")
+    path_env = f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    uid = subprocess.check_output(["id", "-u"], text=True).strip()
+
+    # Always clean up legacy high-frequency daily/sync plists unless explicitly requested
+    removed = []
+    if not args.with_daily:
+        for old_label in ("com.zsy.dev-flywheel.daily", "com.zsy.dev-flywheel.sync"):
+            old_plist = la_dir / f"{old_label}.plist"
+            if old_plist.exists():
+                subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(old_plist)], capture_output=True, check=False)
+                old_plist.unlink()
+                removed.append(old_label)
+
+    specs = [
+        ("com.zsy.dev-flywheel.weekly", [bin_path, "tick", "--mode", "weekly", "--deliver"], "<key>StartCalendarInterval</key>\n  <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>10</integer><key>Minute</key><integer>0</integer></dict>"),
+    ]
+    if args.with_daily:
+        specs.append(("com.zsy.dev-flywheel.daily", [bin_path, "tick", "--mode", "daily", "--deliver"], "<key>StartCalendarInterval</key>\n  <dict><key>Hour</key><integer>23</integer><key>Minute</key><integer>30</integer></dict>"))
+
+    written = []
+    for label, prog_args, sched_xml in specs:
+        plist = la_dir / f"{label}.plist"
+        args_xml = "\n    ".join(f"<string>{a}</string>" for a in prog_args)
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    {args_xml}
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{path_env}</string>
+    <key>HOME</key>
+    <string>{HOME}</string>
+    <key>DEV_WORKFLOW_REPO</key>
+    <string>{cfg.repo_root}</string>
+  </dict>
+  {sched_xml}
+  <key>StandardOutPath</key>
+  <string>{cfg.state_dir}/logs/{label}.log</string>
+  <key>StandardErrorPath</key>
+  <string>{cfg.state_dir}/logs/{label}.err.log</string>
+</dict>
+</plist>
+"""
+        plist.write_text(xml, encoding="utf-8")
+        written.append(str(plist))
+        if args.load:
+            subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist)], capture_output=True, check=False)
+            subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], check=True)
+    print(json.dumps({"written": written, "removed": removed, "loaded": args.load}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    """Compact local SQLite (strip ignored payloads & VACUUM) to keep local disk footprint tiny (<100KB)."""
+    cfg = load_config()
+    store = StateStore(cfg.db_path)
+    with store._conn() as conn:
+        conn.execute("UPDATE runs SET signals_json='{}', skills_json='[]', workflow_key='', stage='' WHERE status='ignored'")
+        if args.days > 0:
+            cutoff = (datetime.now(SGT) - timedelta(days=args.days)).isoformat(timespec="seconds")
+            conn.execute("DELETE FROM runs WHERE status='ignored' AND ended_at != '' AND ended_at < ?", (cutoff,))
+    import sqlite3
+    c = sqlite3.connect(str(cfg.db_path))
+    c.execute("VACUUM")
+    c.close()
+    size_kb = round(cfg.db_path.stat().st_size / 1024, 1) if cfg.db_path.exists() else 0.0
+    print(json.dumps({"db_size_kb": size_kb}, ensure_ascii=False))
+    return 0
+
+
+def cmd_dirty(_args: argparse.Namespace) -> int:
+    print(json.dumps(check_dirty_repo(load_config().repo_root), indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_baseline(_args: argparse.Namespace) -> int:
+    """Mark all currently scanned historical runs as evaluated so daily ticks only inspect fresh runs."""
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    store = StateStore(cfg.db_path)
+    marked = 0
+    for r in store.list_runs(status="scanned", limit=1000):
+        step = json.loads(r["cursor_json"] or "{}").get("max_step", 0)
+        store.mark_run_status(r["source"], r["source_id"], "evaluated", evaluated_cursor=step)
+        marked += 1
+    print(json.dumps({"baselined_runs": marked}, ensure_ascii=False))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    prop = StateStore(load_config().db_path).get_proposal(args.proposal_id)
+    if not prop:
+        print(f"Proposal not found: {args.proposal_id}", file=sys.stderr)
+        return 1
+    print(json.dumps(prop, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    rc = installer.main(["--doctor"])
+    telem = query_orch_telemetry(days=7)
+    if telem:
+        print(f"[doctor] orch-metrics (7d): {json.dumps(telem, ensure_ascii=False)}")
+    return rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="dev-flywheel", description="Personal AI dev-workflow evaluation flywheel")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("scan", help="0-Token incremental scan of local transcripts")
+    sp.add_argument("--days", type=int, default=30)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_scan)
+
+    dp = sub.add_parser("dossier", help="Render compact 3-5KB Markdown execution dossier")
+    dp.add_argument("--conv", default="")
+    dp.add_argument("--skill", default="")
+    dp.add_argument("--workflow", default="")
+    dp.add_argument("--last", type=int, default=3)
+    dp.add_argument("--days", type=int, default=30)
+    dp.add_argument("--refresh", action="store_true")
+    dp.add_argument("--raw", action="store_true")
+    dp.set_defaults(func=cmd_dossier)
+
+    tp = sub.add_parser("tick", help="Scheduled daily/weekly/sync flywheel cycle")
+    tp.add_argument("--mode", choices=("daily", "weekly", "sync"), default="daily")
+    tp.add_argument("--days", type=int, default=7)
+    tp.add_argument("--dry-run", action="store_true")
+    tp.add_argument("--deliver", action="store_true")
+    tp.add_argument("--no-eval", action="store_true")
+    tp.add_argument("--force", action="store_true")
+    tp.set_defaults(func=cmd_tick)
+
+    sub.add_parser("sync", help="Reconcile merged PRs and safely ff-only sync repo").set_defaults(func=cmd_sync)
+
+    rp = sub.add_parser("revert", help="Open a GitHub Revert PR for a merged proposal")
+    rp.add_argument("proposal_id")
+    rp.add_argument("--dry-run", action="store_true")
+    rp.set_defaults(func=cmd_revert)
+
+    np = sub.add_parser("notify-test", help="Verify Feishu bot DM card delivery")
+    np.add_argument("--deliver", action="store_true")
+    np.add_argument("--nonce", default="v1")
+    np.set_defaults(func=cmd_notify_test)
+
+    lp = sub.add_parser("install-launchd", help="Install ultra-light weekly-only launchd schedule")
+    lp.add_argument("--load", action="store_true")
+    lp.add_argument("--with-daily", action="store_true", help="Also enable 23:30 daily tick (off by default to save battery)")
+    lp.set_defaults(func=cmd_install_launchd)
+
+    pp = sub.add_parser("prune", help="Compact local SQLite to minimal footprint")
+    pp.add_argument("--days", type=int, default=14)
+    pp.set_defaults(func=cmd_prune)
+
+    sub.add_parser("dirty", help="Show uncommitted Mode B edits").set_defaults(func=cmd_dirty)
+    sub.add_parser("baseline", help="Mark existing scanned runs as evaluated baseline").set_defaults(func=cmd_baseline)
+
+    shp = sub.add_parser("show", help="Show local proposal details & evidence")
+    shp.add_argument("proposal_id")
+    shp.set_defaults(func=cmd_show)
+
+    sub.add_parser("doctor", help="Verify symlinks, git hooks, privacy gate, and telemetry").set_defaults(func=cmd_doctor)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

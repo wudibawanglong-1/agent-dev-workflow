@@ -1,0 +1,4 @@
+interface:
+  display_name: "Generate Test Cases"
+  short_description: "Traceable test cases from requirements or code"
+  default_prompt: "Use $gen-test-case to generate traceable test cases from the available requirements and/or relevant code."
