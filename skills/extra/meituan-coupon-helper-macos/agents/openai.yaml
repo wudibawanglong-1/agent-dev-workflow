@@ -1,0 +1,4 @@
+interface:
+  display_name: "美团领券助手（macOS）"
+  short_description: "在 macOS 上安全绑定账号并按需手动领取美团优惠券"
+  default_prompt: "Use $meituan-coupon-helper-macos to manually claim available Meituan coupons now."

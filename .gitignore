@@ -1,0 +1,28 @@
+# OS & Python caches
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Secrets, local configs & runtime data (NEVER commit)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db
+*.jsonl
+*.log
+*.tsv
+config.local.json
+rules/*.local.md
+.local/
+state/
+evidence/
+evaluations/
+worktrees/
+cache/

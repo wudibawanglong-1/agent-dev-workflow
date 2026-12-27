@@ -1,0 +1,6 @@
+interface:
+  display_name: "gen-workspace"
+  short_description: "Create project worktrees inside a named workspace folder"
+  default_prompt: "Use $gen-workspace with feature/<name> to create a branch and worktree at ~/IdeaProjects/<name>/<project-name> from origin/master."
+policy:
+  allow_implicit_invocation: false

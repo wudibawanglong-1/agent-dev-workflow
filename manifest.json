@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "repo": "wudibawanglong-1/agent-dev-workflow",
+  "skills": {
+    "prd-to-design": {
+      "source": "skills/core/prd-to-design",
+      "targets": [".agents/skills/prd-to-design"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "design-doc-impl": {
+      "source": "skills/core/design-doc-impl",
+      "targets": [".agents/skills/design-doc-impl"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "design-doc-spec": {
+      "source": "skills/core/design-doc-spec",
+      "targets": [".agents/skills/design-doc-spec"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "orchestrator": {
+      "source": "skills/core/orchestrator",
+      "targets": [".agents/skills/orchestrator"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "agy": {
+      "source": "skills/core/agy",
+      "targets": [".agents/skills/agy"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "gpt": {
+      "source": "skills/core/gpt",
+      "targets": [".agents/skills/gpt"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "grilling": {
+      "source": "skills/core/grilling",
+      "targets": [".agents/skills/grilling"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "codebase-design": {
+      "source": "skills/core/codebase-design",
+      "targets": [".agents/skills/codebase-design"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "review-loop": {
+      "source": "skills/core/review-loop",
+      "targets": [".gemini/config/skills/review-loop", ".agents/skills/review-loop"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "buge-release-doc": {
+      "source": "skills/core/buge-release-doc",
+      "targets": [".codex/skills/buge-release-doc"],
+      "zone": "core",
+      "evaluate": true
+    },
+    "agy-monthly-token-usage": {
+      "source": "skills/extra/agy-monthly-token-usage",
+      "targets": [".codex/skills/agy-monthly-token-usage"],
+      "zone": "extra",
+      "evaluate": false
+    },
+    "aily-codex-reuse": {
+      "source": "skills/extra/aily-codex-reuse",
+      "targets": [".codex/skills/aily-codex-reuse"],
+      "zone": "extra",
+      "evaluate": false
+    },
+    "find-class": {
+      "source": "skills/extra/find-class",
+      "targets": [".codex/skills/find-class"],
+      "zone": "extra",
+      "evaluate": false
+    },
+    "gen-apifox-visualizer": {
+      "source": "skills/extra/gen-apifox-visualizer",
+      "targets": [".codex/skills/gen-apifox-visualizer"],
+      "zone": "extra",
+      "evaluate": false
+    },
+    "gen-test-case": {
+      "source": "skills/extra/gen-test-case",
+      "targets": [".codex/skills/gen-test-case"],
+      "zone": "extra",
+      "evaluate": false
+    },
+    "gen-workspace": {
+      "source": "skills/extra/gen-workspace",
+      "targets": [".codex/skills/gen-workspace"],
+      "zone": "extra",
+      "evaluate": false
+    },
+    "kaihei-bug-triage": {
+      "source": "skills/extra/kaihei-bug-triage",
+      "targets": [".codex/skills/kaihei-bug-triage"],
+      "zone": "extra",
+      "evaluate": false
+    },
+    "meituan-coupon-helper-macos": {
+      "source": "skills/extra/meituan-coupon-helper-macos",
+      "targets": [".codex/skills/meituan-coupon-helper-macos"],
+      "zone": "extra",
+      "evaluate": false
+    },
+    "week-report": {
+      "source": "skills/extra/week-report",
+      "targets": [".codex/skills/week-report"],
+      "zone": "extra",
+      "evaluate": false
+    }
+  },
+  "tools": {
+    "review-loop": {
+      "source": "tools/review-loop",
+      "target": "tools/review-loop",
+      "bin_link": {
+        "source": "tools/review-loop/review_loop.py",
+        "target": ".local/bin/review-loop"
+      }
+    }
+  },
+  "rules": {
+    "gemini": {
+      "target": ".gemini/AGENTS.md",
+      "sources": ["rules/shared.md", "rules/gemini.md"],
+      "local_override": ".config/dev-flywheel/rules/gemini.local.md"
+    },
+    "codex": {
+      "target": ".codex/AGENTS.md",
+      "sources": ["rules/shared.md", "rules/codex.md"],
+      "local_override": ".config/dev-flywheel/rules/codex.local.md"
+    }
+  },
+  "external_refs": {
+    "buge-ops-patrol": {"repo_path": ".local/share/buge-obs", "evaluate": false},
+    "buge-release-watch": {"repo_path": ".local/share/buge-obs", "evaluate": true},
+    "kaihei-bug-auto-triage": {"local_path": ".agents/skills/kaihei-bug-auto-triage", "evaluate": false}
+  }
+}

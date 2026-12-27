@@ -1,0 +1,7 @@
+interface:
+  display_name: "上线文档生成与核对"
+  short_description: "核准代码与线上现状，生成统一最简上线文档或复核发版前置就绪度"
+  default_prompt: "使用 $buge-release-doc 核准当前分支改动与目标环境现状，生成最简上线文档并写入指定飞书链接。"
+
+policy:
+  allow_implicit_invocation: true

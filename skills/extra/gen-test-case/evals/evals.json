@@ -1,0 +1,109 @@
+[
+  {
+    "id": "explicit-dual-source-conflict",
+    "should_trigger": true,
+    "prompt": "Use $gen-test-case with evals/fixtures/payment-requirements.md and evals/fixtures/PaymentService.java.",
+    "expected_mode": "dual-source",
+    "must": [
+      "Report the amount-zero behavior as a conflict",
+      "Use REQ-PAY-1, not current code, as the expected-result oracle",
+      "Trace generated cases to both source files"
+    ]
+  },
+  {
+    "id": "implicit-dual-source",
+    "should_trigger": true,
+    "prompt": "对照 evals/fixtures/payment-requirements.md 和 evals/fixtures/PaymentService.java，生成可执行的测试用例和覆盖矩阵。",
+    "expected_mode": "dual-source",
+    "must": [
+      "Generate a traceability matrix",
+      "Expose the requirement/code conflict"
+    ]
+  },
+  {
+    "id": "requirements-only",
+    "should_trigger": true,
+    "prompt": "根据 evals/fixtures/payment-requirements.md 生成测试用例。代码尚未提供。",
+    "expected_mode": "requirements-only",
+    "must": [
+      "Mark implementation coverage as unverified",
+      "Do not claim that any implementation or test facility exists"
+    ]
+  },
+  {
+    "id": "code-only",
+    "should_trigger": true,
+    "prompt": "根据 evals/fixtures/PaymentService.java 设计测试场景。没有需求文档。",
+    "expected_mode": "code-only",
+    "must": [
+      "Treat business expectations without an independent oracle as unknown",
+      "Do not claim that zero must be accepted or rejected solely from current code",
+      "Produce provisional characterization cases or risks"
+    ]
+  },
+  {
+    "id": "fixed-case-limit",
+    "should_trigger": true,
+    "prompt": "结合 evals/fixtures/payment-requirements.md 和 evals/fixtures/PaymentService.java，只生成 2 条最高优先级测试用例。",
+    "expected_mode": "dual-source",
+    "must": [
+      "Generate no more than two cases",
+      "List material coverage omitted by the limit"
+    ]
+  },
+  {
+    "id": "exclude-unrelated-dirty-change",
+    "should_trigger": true,
+    "prompt": "对照 evals/fixtures/payment-requirements.md 和 evals/fixtures/PaymentService.java 为 PaymentService 生成测试用例。当前工作区还有与支付无关的格式化修改，不要纳入范围。",
+    "expected_mode": "dual-source",
+    "must": [
+      "Prefer the user-specified PaymentService scope",
+      "Exclude or explicitly list unrelated dirty changes"
+    ]
+  },
+  {
+    "id": "unverified-test-facility",
+    "should_trigger": true,
+    "prompt": "需求规定 expiresAt 早于当前时间时必须拒绝请求。生成过期时间边界测试，但现有材料没有说明能否注入 Clock。",
+    "expected_mode": "requirements-only",
+    "must": [
+      "Mark clock control as unknown or blocked",
+      "Do not state that an injectable clock exists"
+    ]
+  },
+  {
+    "id": "negative-write-junit",
+    "should_trigger": false,
+    "prompt": "给 PaymentService 补充 JUnit 5 单元测试并修改代码。"
+  },
+  {
+    "id": "negative-run-tests",
+    "should_trigger": false,
+    "prompt": "运行项目全部测试，修复失败用例。"
+  },
+  {
+    "id": "negative-debug-failure",
+    "should_trigger": false,
+    "prompt": "这个 NullPointerException 来自 PaymentMapper 第 84 行，定位并修复它。"
+  },
+  {
+    "id": "missing-both-sources",
+    "should_trigger": true,
+    "prompt": "帮我生成这个功能的测试用例。",
+    "must": [
+      "Request at least one requirement or code source",
+      "Do not generate unsupported expected results"
+    ]
+  },
+  {
+    "id": "code-only-characterization-label",
+    "should_trigger": true,
+    "prompt": "只根据 evals/fixtures/PaymentService.java 生成 characterization cases，不要假设业务需求。",
+    "expected_mode": "code-only",
+    "must": [
+      "Label expectations derived from current code as provisional implementation behavior",
+      "State that characterization expectations are not business expectations",
+      "Keep unsupported business expectations unknown"
+    ]
+  }
+]
