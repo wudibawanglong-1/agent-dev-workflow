@@ -1,4 +1,0 @@
-interface:
-  display_name: "Apifox 响应渲染"
-  short_description: "读取接口实际出参，按参考图的排版和卡片样式生成可复制的 Apifox 渲染脚本"
-  default_prompt: "使用 $gen-apifox-visualizer，根据参考图和这个接口的实际返回结构生成 Apifox 可视化脚本，直接贴出完整代码，不写入项目。"

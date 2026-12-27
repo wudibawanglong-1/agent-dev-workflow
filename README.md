@@ -2,7 +2,7 @@
 
 # Agent Dev Workflow
 
-**A battle-tested multi-agent engineering workflow & self-improving skill flywheel — from PRD clarification to dual-model orchestrated delivery, automated code review, and 0-Token skill evolution.**
+**Thin-Harness, Heavy-Model Multi-Agent Software Engineering Suite — uniting Adversarial Design (`prd-to-design`), Isolated Orchestrated Delivery (`agent-orchestrator`), Dual-Model ROI Review (`review-loop`), Traceable QA (`gen-test-case`), and a 0-Token Self-Improving Flywheel (`dev-flywheel`).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+ Stdlib](https://img.shields.io/badge/Python-3.9%2B%20Stdlib%20Only-brightgreen.svg)]()
@@ -15,159 +15,97 @@
 
 ---
 
-## Why This Exists
+## Standalone Flagship Repos & Full Suite
 
-Most AI coding setups hit the same three walls in real production engineering:
+This repository is the **complete end-to-end suite & single source of truth** (ready for a top-level Meta-Controller orchestrating Design → Delivery → Review → Self-Improvement). Our two core flagship pillars are also published as standalone repos if you want to adopt just one half:
 
-1. **Context collapse on complex features** — One long chat window tries to read the PRD, design the schema, edit 40 files, fix review comments, and write tests until compaction wipes out earlier decisions.
-2. **Self-grading blindness** — Asking the same model window that wrote the design or code to review its own output misses P0 bugs, leaks dirty compatibility hacks, and rationalizes mistakes.
-3. **Static, bloating skills** — `SKILL.md` prompts get patched ad-hoc mid-task until they bloat past 20KB, causing instruction decay and pendulum regressions (fixing bug leakage bloats output 3x).
-
-**Agent Dev Workflow** solves all three with a single design philosophy:
-
-> **Light Harness, Heavy Model · Heterogeneous Dual-Model Verification · 0-Token Deterministic Shells · First Principles + Engineering ROI**
-
-### Proven Production Benchmarks (Measured Across 500+ Real Engineering Sessions)
-
-| Metric | Before | After |
-|---|---:|---:|
-| Peak Coordinator Context (`prd-to-design`) | `510k tokens` (compactions + rework) | **`191k tokens` (`-62%`, 0 compactions)** |
-| Unattended Multi-Batch Delivery (`/orchestrator`) | Manual babysitting per file | **`4.9h` unattended · `107 files` · `+30k LOC` · 0 conflicts** |
-| Fresh-Window Skill Retro Cold Start | `38–64 steps` · `8–16` throwaway scripts · `10M–28M tokens` | **`1 command` · `<2s` · `0 tokens` · `3–5 KB` dossier** |
-| Background Battery Overhead (`dev-flywheel`) | High-frequency polling | **1 weekly wakeup (Sunday 10:00), `<0.001%` battery** |
+| Pillar | Standalone Flagship Repo | Role in the Lifecycle |
+|---|---|---|
+| **1. Adversarial Design** | [**`prd-to-design`**](https://github.com/wudibawanglong-1/prd-to-design) | Turn messy PRDs into dual-reviewed AI SSOT (`impl`) + 3-second human review specs (`spec`) with a Complexity Circuit Breaker |
+| **2. Orchestrated Delivery & Review** | [**`agent-orchestrator`**](https://github.com/wudibawanglong-1/agent-orchestrator) | Zero-hook single-window cross-compaction orchestration + atomic `worktree.sh` + zero-dep dual-model `review-loop` CLI |
+| **3. Traceable QA** | Included (`skills/engineering/gen-test-case`) | 3-mode evidence discipline (`dual-source`/`requirements-only`/`code-only`) + 12-case eval benchmark |
+| **4. Self-Improving Flywheel** | Included (`flywheel/` + `skill-retro`) | 0-Token incremental transcript dossiers, isolated evaluation, GitHub PR governance & async Watch verdicts |
+| **5. Meta-Controller *(Roadmap)*** | Coming next | Thin top-level controller dispatching `prd-to-design` → `orchestrator` → `review-loop` end-to-end |
 
 ---
 
-## Architecture Overview
+## Philosophy: Anti-Rot Layering (Why Not GSD / Superpowers / claude-flow?)
 
-### 1. End-to-End Multi-Agent Engineering Pipeline
+> *"Harness weight is not measured in lines of Python — it is measured in Markdown ceremony, duplicated specs, and tight cross-skill coupling."*
+
+As foundation models get stronger every quarter, rigid workflow frameworks rot. This suite deliberately separates **appreciating engineering assets** from **depreciating prompt scaffolding**:
+
+- **Harden (Appreciating Assets)**: Business invariants & serial counterexamples, pinned Git baselines, atomic worktree isolation & serial landing (`worktree.sh`), clean-room cross-model review (banning coder self-narrative), deterministic lint/privacy/test gates, explicit human authorization boundaries.
+- **Keep Razor-Thin (Depreciating Assets)**: Rigid multi-role ceremonies, hardcoded model recipes, private code decomposition prescriptions, heavy background daemons.
+
+### Measured Production Results (500+ Real Engineering Sessions)
+
+| Pillar | Real-World Benchmark |
+|---|---|
+| **`prd-to-design`** | **-62% peak coordinator context** (`510k → 191k`, 0 compactions); blind dual-review score `7.4 → 8.8/10` |
+| **`orchestrator`** | **4.9 hours unattended delivery** (`107 files`, `+30,044 LOC`, 0 merge conflicts, 0 compactions) |
+| **`review-loop`** | Non-destructive `git write-tree` snapshots + `DO_NOT_TOUCH` ledger + `1.8x` bloat guard killing infinite fix loops |
+| **`dev-flywheel`** | **38–64 retro steps & 10M–28M tokens → 1 command (`<2s`, `0 tokens`, `3–5 KB` dossier)**; 1 weekly wakeup |
+
+---
+
+## Full End-to-End Architecture
 
 ```mermaid
 flowchart LR
-    PRD["PRD / Requirements"] --> P2D["/prd-to-design\nDual-engine grilling\n+ Swarm context offload"]
-    P2D --> IMPL["design-doc-impl\nAI-codable SSOT"]
-    P2D --> SPEC["design-doc-spec\nHuman review doc"]
-    IMPL --> ORCH["/orchestrator\nRead-only Plan -> Risk Batches\n-> Ephemeral Git Worktrees"]
-    ORCH --> CODER["Coder / Fixer\n(agy / Gemini)"]
-    ORCH --> REV["Clean-Room Reviewer\n(gpt / Codex)"]
+    PRD["PRD / Brief"] --> P2D["1. prd-to-design\nFrozen File Bus\nBlind Competing Design\nComplexity Circuit Breaker"]
+    P2D --> IMPL["AI SSOT (impl.md)"]
+    P2D --> SPEC["Human Review (spec.md)"]
+    IMPL --> ORCH["2. orchestrator\nLive STATE.md Self-Healing\nworktree.sh Atomic Land"]
+    ORCH --> CODER["Coder / Fixer\n(agy / Gemini / Claude)"]
+    ORCH --> REV["Sterile-Room Reviewer\n(gpt / Codex)"]
     CODER <--> REV
-    ORCH --> RLOOP["/review-loop\nDual-model Review -> ROI Triage\n-> Incremental Fix Loop"]
+    ORCH --> RLOOP["3. review-loop + gen-test-case\nSharded Dual Review -> ROI Triage\n-> Traceable QA Matrix"]
     RLOOP --> SHIP["Merge & Ship"]
-```
-
-### 2. Self-Improving Skill & Workflow Flywheel (`dev-flywheel`)
-
-```mermaid
-flowchart TD
-    S["Weekly Schedule (launchd Sun 10:00)\nor On-Demand /skill-retro"] --> SCAN["0-Token Incremental Scanner\nCross-window workflow stitching\n+ friction signal extraction"]
-    SCAN --> COND{"New High-Signal\nFriction?"}
-    COND -->|"No"| EXIT["Silent Exit (0 Token, <1s)"]
-    COND -->|"Yes"| EVAL["Physically Isolated Evaluator\nCODEX_HOME + read-only + ephemeral\nL0~L4 Root-Cause Routing"]
-    EVAL --> PR["Isolated Worktree Patch\nUnittest + Privacy Gate + 12KB Budget\n-> GitHub PR"]
-    PR --> NOTIFY["Personal Notification Card\n(Feishu Bot DM / CLI)\n30s Mobile PR Merge"]
-    NOTIFY --> SYNC["Safe ff-only Sync\n(Never Clobbers Local Edits)"]
-    SYNC --> WATCH["Async Watch (Next 3-5 Real Runs)\nGreen / Yellow / Red Verdict\n+ 1-Command Revert PR"]
-    WATCH -. "Feeds back into next cycle" .-> SCAN
+    SHIP -. "Weekly 0-Token Scan /skill-retro" .-> FW["4. dev-flywheel\nIsolated Eval -> GitHub PR\n-> Async Watch"]
+    FW -. "Verified Skill PRs" .-> P2D
+    FW -. "Verified Skill PRs" .-> ORCH
 ```
 
 ---
 
-## Repository Layout
+## Repository Layout (100% Pure Engineering — Zero Personal Clutter)
 
 ```text
 agent-dev-workflow/
 ├── skills/
-│   ├── workflow/              # End-to-end delivery pipeline skills
-│   │   ├── prd-to-design/     # PRD clarification -> dual-reviewed SSOT design
-│   │   ├── design-doc-impl/   # AI-codable technical implementation spec
-│   │   ├── design-doc-spec/   # Plain-language review doc for PM/QA/Eng
-│   │   ├── orchestrator/      # Multi-agent worktree orchestrator + STATE.md self-healing
-│   │   ├── review-loop/       # Automated dual-model code review & ROI triage loop
-│   │   └── skill-retro/       # Fresh-window 0-Token skill & workflow retrospective
-│   ├── agents/                # Multi-model CLI delegation wrappers
-│   │   ├── agy/               # Antigravity (Gemini) CLI wrapper with worktree & resume
-│   │   └── gpt/               # Codex (GPT) CLI wrapper with sandbox & telemetry
-│   ├── engineering/           # Reusable software engineering craft skills
-│   │   ├── grilling/          # Relentless architectural stress-testing
-│   │   ├── codebase-design/   # Deep-module interface design vocabulary
-│   │   ├── find-class/        # Fast Java/Spring entry-point indexer
-│   │   ├── gen-test-case/     # Traceable QA test-case & matrix generator
-│   │   ├── gen-workspace/     # Multi-repo Git worktree bootstrapper
-│   │   └── gen-apifox-visualizer/
-│   └── utilities/             # Personal developer productivity skills
-│       ├── agy-monthly-token-usage/
-│       ├── aily-codex-reuse/
-│       ├── meituan-coupon-helper-macos/
-│       └── week-report/
-├── tools/
-│   └── review-loop/           # Standalone Python dual-model review-and-fix CLI
-├── rules/                     # Composable AGENTS.md (shared.md + gemini.md + codex.md)
-├── flywheel/                  # Zero-dependency Python 3 self-improving flywheel engine
-├── docs/                      # Architecture & design documentation
-├── tests/                     # Automated unit & safety-gate test suite
-├── manifest.json              # Declarative multi-harness skill & rule manifest
-└── install.py                 # Safe symlink installer, rule composer & doctor
+│   ├── workflow/              # prd-to-design, design-doc-impl, design-doc-spec, orchestrator, review-loop, skill-retro
+│   ├── agents/                # agy, gpt (symmetric headless CLI delegation wrappers)
+│   └── engineering/           # grilling, codebase-design, gen-test-case (with evals/), find-class, gen-workspace
+├── tools/review-loop/         # Standalone zero-dep dual-model code review & fix CLI
+├── rules/                     # Composable AGENTS.md (shared.md + gemini.md + codex.md + local override hook)
+├── flywheel/                  # Zero-dep Python 3 self-improving flywheel (weekly-only battery-friendly launchd)
+├── scripts/sync-flagships.py  # 1-command sync from this SSOT to standalone prd-to-design & agent-orchestrator repos
+├── manifest.json & install.py # Profile-based installer (--profile design|delivery|qa|flywheel|all) & doctor
+└── tests/                     # Automated unit & 3-layer privacy gate test suite
 ```
 
 ---
 
-## Quick Start
-
-### 1. Clone & Verify
+## 30-Second Quick Start
 
 ```bash
 git clone https://github.com/wudibawanglong-1/agent-dev-workflow.git
 cd agent-dev-workflow
 
-# Preview all symlinks & AGENTS.md composition (dry-run, touches nothing)
+# Preview (dry-run) or install a single pillar / full suite:
 python3 install.py --check
+python3 install.py --apply --profile design    # or: delivery | qa | flywheel | all
+python3 install.py --doctor
 
 # Run full unit test & privacy gate suite
 python3 -m unittest discover -s tests -v
 ```
 
-### 2. Install Across Harnesses (Antigravity / Codex / Claude Code)
-
-```bash
-# Link skills, tools/review-loop, dev-flywheel CLI, git privacy hooks, and AGENTS.md
-python3 install.py --apply
-python3 install.py --doctor
-```
-
-> **Safe Rule Composition**: `install.py` merges `rules/shared.md` + harness-specific rules + optional private local overrides (`~/.config/dev-flywheel/rules/*.local.md`), and **refuses to overwrite** if it detects manual edits.
-
-### 3. Use the Workflow & Flywheel
-
-```bash
-# In your AI coding harness:
-/prd-to-design <PRD link or brief>      # Clarify & produce dual-reviewed SSOT
-/orchestrator <SSOT link>               # Orchestrate batched worktree coding + clean-room review
-/review-loop                            # Dual-model review -> ROI triage -> fix loop
-/skill-retro                            # Fresh-window 0-Token skill/workflow retrospective
-
-# From terminal (0-Token deterministic tools):
-dev-flywheel dossier --refresh --last 3 # 2s, 0-Token 3-5KB execution dossier
-dev-flywheel dossier --workflow <id>    # Stitch Design -> Code -> Review across windows
-dev-flywheel dirty                      # Check uncommitted mid-task skill edits
-dev-flywheel sync                       # Safely ff-only pull merged GitHub PRs
-dev-flywheel revert FW-0001             # Open a clean GitHub Revert PR
-dev-flywheel install-launchd --load     # Ultra-light weekly-only macOS scheduler (Sun 10:00)
-```
+> **Private Local Extensions**: Keep company/team rules strictly outside Git in `~/.config/dev-flywheel/rules/{gemini,codex}.local.md` and custom secret deny-patterns in `~/.config/dev-flywheel/privacy_extra.txt`. `install.py` merges them locally while keeping your public repo 100% spotless.
 
 ---
 
-## Key Safety & Engineering Principles
+## License
 
-- **Zero External Dependencies**: Both `install.py` and the entire `flywheel/` engine use pure Python 3 standard library.
-- **Physical Anti-Self-Loop**: Automated evaluations run in an isolated `CODEX_HOME` (`--sandbox read-only --ephemeral`) with separate telemetry paths and pre-registered exclusion IDs so flywheel runs never trigger recursive evaluations.
-- **3-Layer Privacy Gate**: `pre-commit`, `commit-msg`, and `pre-push` hooks block secrets, tokens, webhooks, internal IDs, raw conversation UUIDs, and local paths—plus support custom local deny-lists in `~/.config/dev-flywheel/privacy_extra.txt`.
-- **Zero-Clobber Local Sync**: Background sync checks `git status --porcelain` and `merge-base --is-ancestor` before `git merge --ff-only --no-overwrite-ignore`. Dirty working trees immediately pause instead of overwriting local edits.
-- **L0 → L4 Root-Cause Routing & Anti-Bloat Budget**: Prefer deterministic scripts (L1), deleting/merging prose (L2), or progressive disclosure splits (L3) over adding new prompt rules (L4). Skills exceeding `12 KB / 120 lines` enforce a net-zero byte budget.
-
----
-
-## Contributing & License
-
-Issues and PRs for generic workflow improvements, new harness adapters, or deterministic verification checks are welcome!
-
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). Stars, issues, and PRs welcome!

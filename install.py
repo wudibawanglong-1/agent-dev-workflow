@@ -95,6 +95,7 @@ def run_install(
     *,
     apply: bool = False,
     force_replace: bool = False,
+    profile: str = "all",
     repo_root: Path = REPO_ROOT,
     home: Path = HOME,
     state_file: Path = STATE_FILE,
@@ -104,8 +105,16 @@ def run_install(
     report: List[str] = []
     errors = 0
 
+    selected_skills = (
+        set(manifest.get("profiles", {}).get(profile, []))
+        if profile != "all"
+        else set(manifest["skills"].keys())
+    )
+
     # 1. Skills symlinks
     for name, cfg in manifest["skills"].items():
+        if name not in selected_skills:
+            continue
         src = repo_root / cfg["source"]
         if not src.exists():
             report.append(f"[ERROR] missing source skill: {src}")
@@ -192,9 +201,10 @@ def main(argv: List[str] | None = None) -> int:
     group.add_argument("--apply", action="store_true", help="Apply symlinks, rules, and git hooks")
     group.add_argument("--doctor", action="store_true", help="Verify all links, hooks, and privacy gate")
     parser.add_argument("--force-replace", action="store_true", help="Replace existing non-symlink dirs/files (initial migration)")
+    parser.add_argument("--profile", default="all", choices=("all", "design", "delivery", "qa", "flywheel", "extras"), help="Install subset profile")
     args = parser.parse_args(argv)
 
-    rc, lines = run_install(apply=args.apply, force_replace=args.force_replace)
+    rc, lines = run_install(apply=args.apply, force_replace=args.force_replace, profile=args.profile)
     for line in lines:
         print(line)
     if args.doctor:

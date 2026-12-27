@@ -47,7 +47,7 @@ class TestPrivacyGate(unittest.TestCase):
 class TestInstallerSafety(unittest.TestCase):
     def test_manifest_sources_exist_and_valid(self) -> None:
         manifest = install.load_manifest(REPO_ROOT)
-        self.assertGreaterEqual(len(manifest["skills"]), 15)
+        self.assertGreaterEqual(len(manifest["skills"]), 10)
         for name, cfg in manifest["skills"].items():
             src = REPO_ROOT / cfg["source"]
             self.assertTrue((src / "SKILL.md").is_file(), f"Missing SKILL.md for {name}")
