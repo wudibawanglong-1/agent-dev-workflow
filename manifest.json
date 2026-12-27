@@ -62,6 +62,12 @@
       "zone": "core",
       "evaluate": true
     },
+    "skill-retro": {
+      "source": "skills/core/skill-retro",
+      "targets": [".agents/skills/skill-retro"],
+      "zone": "core",
+      "evaluate": false
+    },
     "agy-monthly-token-usage": {
       "source": "skills/extra/agy-monthly-token-usage",
       "targets": [".codex/skills/agy-monthly-token-usage"],
