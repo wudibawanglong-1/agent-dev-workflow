@@ -62,8 +62,8 @@ python3 install.py --doctor
 # 2. 跑通单测与三道隐私门禁
 python3 -m unittest discover -s tests -v
 
-# 3. 同步核心技能变更至独立旗舰仓（维护者一键防漂移）
-python3 scripts/sync-flagships.py
+# 3. 推送 main 后，GitHub Actions 自动校验单测+隐私门禁并同步变更至 prd-to-design 与 agent-orchestrator 独立旗舰仓
+#    （也支持本地预演：python3 scripts/sync-flagships.py --dry-run）
 ```
 
 ---

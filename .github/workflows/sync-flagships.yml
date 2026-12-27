@@ -1,0 +1,79 @@
+name: Sync Flagships
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "skills/workflow/prd-to-design/**"
+      - "skills/workflow/design-doc-impl/**"
+      - "skills/workflow/design-doc-spec/**"
+      - "skills/engineering/grilling/**"
+      - "skills/engineering/codebase-design/**"
+      - "skills/workflow/orchestrator/**"
+      - "skills/workflow/review-loop/**"
+      - "skills/agents/agy/**"
+      - "skills/agents/gpt/**"
+      - "tools/review-loop/**"
+      - "scripts/sync-flagships.py"
+      - ".github/workflows/sync-flagships.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-flagships
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: prd-to-design
+            repo: wudibawanglong-1/prd-to-design
+            secret_key: SYNC_PRD_TO_DESIGN_KEY
+          - name: agent-orchestrator
+            repo: wudibawanglong-1/agent-orchestrator
+            secret_key: SYNC_AGENT_ORCHESTRATOR_KEY
+
+    steps:
+      - name: Checkout SSOT (agent-dev-workflow)
+        uses: actions/checkout@v4
+        with:
+          path: ssot
+
+      - name: Checkout flagship (${{ matrix.name }})
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          path: target
+          ssh-key: ${{ secrets[matrix.secret_key] }}
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Sync canonical subtrees
+        run: python3 ssot/scripts/sync-flagships.py --target "${{ matrix.name }}" --dest target
+
+      - name: Run flagship unit tests
+        working-directory: target
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Privacy gate, commit & push if changed
+        working-directory: target
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to sync for ${{ matrix.name }}."
+            exit 0
+          fi
+          PYTHONPATH="$GITHUB_WORKSPACE/ssot" DEV_WORKFLOW_REPO="$GITHUB_WORKSPACE/target" \
+            python3 -m flywheel.privacy --staged
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          git commit -m "chore(sync): sync from agent-dev-workflow@${SHORT_SHA}"
+          git push origin HEAD:main

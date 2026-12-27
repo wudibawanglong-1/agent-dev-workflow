@@ -26,3 +26,6 @@ evidence/
 evaluations/
 worktrees/
 cache/
+
+# Local private toolkit overlay (separate private git repo, never tracked here)
+private/

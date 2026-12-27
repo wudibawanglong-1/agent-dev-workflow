@@ -53,7 +53,7 @@ def _is_banned_path(rel_path: str) -> str | None:
         return "banned_local_override"
     if p.suffix.lower() in BANNED_EXTENSIONS:
         return f"banned_ext:{p.suffix.lower()}"
-    if any(part in {"cache", "evidence", "evaluations", "worktrees", ".local"} for part in p.parts):
+    if any(part in {"cache", "evidence", "evaluations", "worktrees", ".local", "private"} for part in p.parts):
         return "banned_runtime_dir"
     return None
 

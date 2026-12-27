@@ -80,7 +80,7 @@ agent-dev-workflow/
 ├── tools/review-loop/         # Standalone zero-dep dual-model code review & fix CLI
 ├── rules/                     # Composable AGENTS.md (shared.md + gemini.md + codex.md + local override hook)
 ├── flywheel/                  # Zero-dep Python 3 self-improving flywheel (weekly-only battery-friendly launchd)
-├── scripts/sync-flagships.py  # 1-command sync from this SSOT to standalone prd-to-design & agent-orchestrator repos
+├── scripts/sync-flagships.py  # Auto-syncs canonical subtrees to standalone flagship repos via GitHub Actions on push to main
 ├── manifest.json & install.py # Profile-based installer (--profile design|delivery|qa|flywheel|all) & doctor
 └── tests/                     # Automated unit & 3-layer privacy gate test suite
 ```
