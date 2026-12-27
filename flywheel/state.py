@@ -1,11 +1,12 @@
 """Minimal 3-table SQLite state store (runs, proposals, watches) with WAL & short transactions."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 SGT = timezone(timedelta(hours=8))
 
@@ -89,11 +90,16 @@ class StateStore:
         with self._conn() as conn:
             conn.executescript(SCHEMA_SQL)
 
-    def _conn(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=15)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     # --- KV ---
     def get_kv(self, key: str, default: str = "") -> str:

@@ -165,7 +165,13 @@ def parse_agy_transcript(
                     branches.add(m.group(1))
                 for m in FEISHU_DOC_RE.finditer(utext):
                     doc_tokens.add(m.group(1))
-                if user_turns > 1 and PUSHBACK_RE.search(utext) and len(pushbacks) < 12:
+                if (
+                    user_turns > 1
+                    and len(utext) <= 240
+                    and "\n  " not in utext
+                    and PUSHBACK_RE.search(utext)
+                    and len(pushbacks) < 12
+                ):
                     pushbacks.append({"step": step_idx, "text": utext[:180]})
                 if SHARED_BRANCH_BUILD_RE.search(utext):
                     flags.add("shared_branch_ci_violation")
@@ -214,8 +220,12 @@ def parse_agy_transcript(
                 if step.get("status") == "ERROR" or "Command exited with code " in content:
                     m_code = re.search(r"Command exited with code (\d+)", content)
                     if (m_code and m_code.group(1) != "0") or step.get("status") == "ERROR":
-                        sig = content.splitlines()[-1][:100] if content.splitlines() else "tool_error"
-                        if len(tool_errors) < 12 and sig not in tool_errors:
+                        meaningful = [
+                            ln.strip() for ln in content.splitlines()
+                            if ln.strip() and not ln.strip().startswith(("No output from", "</SYSTEM_MESSAGE>", "Created At:", "Completed At:"))
+                        ]
+                        sig = meaningful[-1][:100] if meaningful else ""
+                        if sig and len(tool_errors) < 12 and sig not in tool_errors:
                             tool_errors.append(sig)
                 if SANDBOX_CONFLICT_RE.search(content):
                     saw_write_fail = True

@@ -17,10 +17,10 @@ class TestPrivacyGate(unittest.TestCase):
     def test_blocks_all_sensitive_patterns(self) -> None:
         samples = [
             ("webhook", "https://open.feishu.cn/open-apis/bot/v2/hook/abc12345-def67890"),
-            ("chat_id", "chat_id = 'oc_22eed58afdfc5b6babefd470c97e67b8'"),
-            ("user_id", "open_id = 'ou_dcc51e01c97ad078baf3106474b5eed4'"),
-            ("app_id", "app_id = 'cli_aa5362be93f81c06'"),
-            ("wiki_url", "https://example.feishu.cn/wiki/KozswUIMXiVlQmkp6qyce2p7npg"),
+            ("chat_id", "chat_id = 'oc_00001111222233334444555566667777'"),
+            ("user_id", "open_id = 'ou_00001111222233334444555566667777'"),
+            ("app_id", "app_id = 'cli_0000111122223333'"),
+            ("wiki_url", "https://example.feishu.cn/wiki/FakeWikiToken1234567890"),
             ("volc_ak", "AKLT1234567890abcdef"),
             ("local_path", "/Users/alice/IdeaProjects/demo"),
         ]
@@ -30,18 +30,18 @@ class TestPrivacyGate(unittest.TestCase):
                 self.assertTrue(findings, f"Expected violation for {label}")
 
     def test_commit_msg_blocks_raw_uuid_and_conversation_uri(self) -> None:
-        bad1 = scan_text("fix: test [src: conversation://38e771d3-188a-44aa-b9c6-e37c9fba4d09]", check_commit_rules=True)
-        bad2 = scan_text("fix: see 38e771d3-188a-44aa-b9c6-e37c9fba4d09", check_commit_rules=True)
+        bad1 = scan_text("fix: test [src: conversation://11111111-2222-3333-4444-555555555555]", check_commit_rules=True)
+        bad2 = scan_text("fix: see 11111111-2222-3333-4444-555555555555", check_commit_rules=True)
         ok = scan_text("fix: guard shared test branch\n\nFlywheel-Proposal: FW-0001\n", check_commit_rules=True)
         self.assertTrue(bad1)
         self.assertTrue(bad2)
         self.assertEqual(ok, [])
 
     def test_redact_text_masks_secrets(self) -> None:
-        raw = "hook https://open.feishu.cn/open-apis/bot/v2/hook/secret-123 and oc_22eed58afdfc5b6babefd470c97e67b8"
+        raw = "hook https://open.feishu.cn/open-apis/bot/v2/hook/secret-123 and oc_00001111222233334444555566667777"
         redacted = redact_text(raw)
         self.assertNotIn("secret-123", redacted)
-        self.assertNotIn("oc_22eed58afdfc5b6babefd470c97e67b8", redacted)
+        self.assertNotIn("oc_00001111222233334444555566667777", redacted)
 
 
 class TestInstallerSafety(unittest.TestCase):
