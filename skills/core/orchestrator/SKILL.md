@@ -44,7 +44,7 @@ argument-hint: "[coder=agy|gpt|...] [reviewer=gpt|agy|...] [需求与方案]"
 3. **定向修复与熔断**：存在必修项时，用极简索引卡（≤30 行，只写 `仅修复 reports/<batch>-verify.md 中的 [编号...]；其余已驳回，禁止改动` + 至多 1~2 行口径补充，严禁复述报告全文）发给 `fixer`，完成后由 `reviewer` 热会话增量复审。子会话若明显过重（经验信号：`duration_seconds > 1800` 或 `total_tokens > 800000`），原地开干净新会话先读 diff 再继续。
 4. **合入与清理**：
    - **受审内容核验**：合入前确认受审 diff 未被后续小修、格式化或 rebase 悄悄改变，并显式核对将被暂存的未跟踪文件清单；纯机械改动做针对性验证，涉及业务语义变化须局部复审。
-   - **串行合入**：执行 `~/.agents/skills/orchestrator/scripts/worktree.sh land` 合入特性分支并自动销毁 worktree。落后基线的并行后续批次先不传 `--push`，在主仓验证无跨文件破编后再推送（冲突 `exit=3`、push 失败 `exit=4` 及房务命令见 `references/ops.md`）。
+   - **串行合入**：执行 `~/.agents/skills/orchestrator/scripts/worktree.sh land --repo <主仓> --worktree <wt目录> --message "<msg>"` 合入特性分支并自动销毁 worktree（无 `--target` 参数）。落后基线的并行后续批次先不传 `--push`，在主仓验证无跨文件破编后再推送（冲突 `exit=3`、push 失败 `exit=4` 及房务命令见 `references/ops.md`）。
    - **同步账本**：若有已批准的口径微调，顺手追加 1 行到 `common.md`；立即更新 `STATE.md`。
 5. **收尾整体验收**：多批次全部 `land` 后，在主仓特性分支 `HEAD` 集中跑全量构建与单测（日志落盘 `/tmp/orch-<id>/logs/`），新开 1 次独立只读 `reviewer` 对照 `impl.md` 审视 `git diff <start_sha>..HEAD`（单批小需求可跳过）；按第四节分诊收口后再向用户汇报。
 6. **可选 L1/L2 测试验收清单**（编码收尾需触发 `$buge-integration-test` / `$buge-env-verify` 时遵循，不另建重型卡片模板）：
@@ -53,6 +53,7 @@ argument-hint: "[coder=agy|gpt|...] [reviewer=gpt|agy|...] [需求与方案]"
    - **每轮 L2 必跑预检**：每次派发 L2（含 R2+ 定向复测）前先本地跑 `tools/buge-testkit/bin/buge-testkit preflight --surface <目标服务> --compact`，退出码 `2` 直接报阻塞、不拉起执行器。
    - **Maven 与共享容器隔离**：严禁在同一工作目录并行跑多个 `mvn` 构测（防止 `target/classes` 竞态），需并行时传 `--worktree` 或串行执行；**`scripts/test-env` 共享 Docker 容器跨 worktree 必须串行**（禁止并发跑 `scripts/test-env test` 互停容器）。
    - **推理档位与 Hook**：R2+ 定向复测/冒烟/`--resume` 默认 `--effort low`；只读 L1 验证与全部 L2 显式加 `--skip-java-hook`（仅编写/修改 Java 测试时保留 Hook）。
+   - **共享测试环境构建红线**：触发 `sit5` 等共享测试环境 CI/部署时，必须先将特性分支合入 `test` 再构建 `test` 分支，**严禁直接构建个人特性分支**覆盖他人环境（且反向严禁将 `test` 合回特性分支）。
 
 ## 四、主控独立分诊与输出纪律
 
