@@ -47,17 +47,17 @@ metadata:
    - 存在更新的 `revision_id` → 做语义 diff：仅措辞/排版微调则静默更新 `impl_ref` 后继续；若涉及外部契约、DB/索引、业务不变量或分期边界变更，立即停机交用户确认后再更新 `impl_ref`。
 4. 更新 Base：`status=["DELIVERING"]`、`blocker=null`。
 
-### 2.2 串行多 AGY 切片接力交付（极薄外层主控，0 上下文压缩）
+### 2.2 串行多 AGY 自适应接力交付（极薄外层主控）
 
-适配器命令与技能优先取 `feishu.json` 的 `adapters` 字段，缺失时回退到本地工作区/全局规则的快捷路由。`/flow deliver` 充当**极薄外层接力控制器**（3~6 小时长任务零上下文压缩）：**小需求（`≤2` 批/极小范围）可在单切片内直接完成**；**中大型需求（`>2` 批）串行循环拉起全新 `run_agy.sh --mode accept-edits` 切片**（每片 0% 历史包袱，启动即读 Base/冻结 `impl.md` + `/tmp/orch-<id>/STATE.md` + `git status`，调用模板见 `references/delivery-contract.md`）：
+适配器优先取 `feishu.json` `adapters`，缺省回退本地快捷路由。`/flow deliver` 充当极薄外层控制器，自适应拆批与安全边界换窗交由 `orchestrator` 决策（清晰任务自然单窗跑完；仅在 `orchestrator` 安全边界换窗时串行拉起新 `run_agy.sh --mode accept-edits`，见 `references/delivery-contract.md`）：
 
-1. **分支与工作区就绪**：确保干净特性分支/worktree 已就绪；新创建或变更目标仓/分支时回写 Base `targets`（如 `<repo>@<branch>`）。
-2. **编码切片循环（`Slice 1..K`，`orchestrator` 切片模式）**：每切片预算 `≤2` 波次或 `≤4` 批次（封板 `impl.md` 满足 `未决项 == 0` 且范围清晰时免机械 Plan 确认），读取返回的 `HANDOFF` 块与 `run_agy.sh` 退出态路由：
-   - `HANDOFF_STATUS: CONTINUE` → 立即拉起下一全新 `run_agy.sh` 切片继续推进；
-   - `failure_kind=network|timeout` → 基于 `STATE.md` + Git 事实原地重跑同一干净切片（最多 **2 次**瞬态重试）；
-   - `HANDOFF_STATUS: FUSE | BLOCKED` → 立即停机，写 `blocker` 到飞书 Base（可选调 `dev-flywheel notify-event`），把精确问题呈交用户；用户回复后记录决策再拉起下一切片；
-   - `HANDOFF_STATUS: DONE` → 进入收尾交付切片。
-3. **收尾交付切片（`Slice K+1`，全新 `run_agy.sh`）**：串行推进交付闭环：
+1. **分支与基线就绪**：确保干净特性分支/worktree 就绪，新创建或变更目标仓/分支时回写 Base `targets`。若存在与当前基线同 SHA 的 `baseline.md` / `pre-impl-hazards.md`（如来自 `prd-to-design`），一并传入 `orchestrator` 供 R0 复用。
+2. **编码接力循环（`orchestrator` 自适应换窗）**：传入冻结 `impl.md`（`未决项 == 0` 且范围清晰时免 Plan 确认）与 `/tmp/orch-<id>/STATE.md`。每次 `run_agy.sh` 返回后，**直读 `STATE.md` 顶层 `状态`** 与退出态路由：
+   - `状态: CONTINUE` → 拉起下一全新 `run_agy.sh` 指向同一 `STATE.md`；
+   - `failure_kind=network|timeout` → 基于 `STATE.md` + Git 事实原地重跑同窗口（最多 **2 次**瞬态重试）；
+   - `状态: FUSE | BLOCKED` → 停机，将 `STATE.md` `阻塞/待拍板` 写入 Base `blocker`（可选 `dev-flywheel notify-event`）并询问用户；回复后记决策再续跑；
+   - `状态: DONE` → 进入收尾交付。
+3. **收尾交付（Delivery Tail，全新 `run_agy.sh`）**：串行推进交付闭环：
    - **整 diff 只读复审与质量门禁**：对特性分支整 diff 执行只读验收与仓内质量门禁，确认已 push。
    - **上线文档 + 测试用例并行生成**：并行派发 `adapters.release_doc_skill`（写至 `workspace_url` 下）与 `adapters.qa_cases_skill`（默认 `gen-test-case`，飞书用例写至 `workspace_url` 下，纯数字 `TC-<digits>` 矩阵落盘 `<test_dir_root>/<deliverable_id>/matrix.md`）。
    - **L1 本地集成测试 + 可选缺口补齐**：使用 `<test_dir_root>/<deliverable_id>/context-pack.md`（若配置 `adapters.context_pack_cmd` 则先生成）与 `matrix.md` 在独立 worktree/干净工作区执行 `adapters.l1_skill`；若 `matrix.md` 存在未映射 L1 用例行，按需做一次定向补齐（详见 `references/delivery-contract.md`）。

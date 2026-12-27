@@ -106,20 +106,20 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 
 > **可选事件通知**：若本机已安装 `dev-flywheel`，`/flow deliver` 在达成提测里程碑（`TESTING`）、命中决策熔断或执行阻塞（`BLOCKED`）时，可调用 `dev-flywheel notify-event --title "<标题>" --status <ok|warn|error> --deliverable "<deliverable_id>" --body "<摘要>"` 发送本人私聊提醒。
 
-## 5. 串行多 AGY 切片接力（Serial Multi-AGY Relay）调用参考
+## 5. 串行多 AGY 自适应接力（Serial Multi-AGY Relay）调用参考
 
-中大型需求（`>2` 批次）由 `/flow deliver` 在外层串行拉起全新 `run_agy.sh --mode accept-edits` 切片，避免单窗口 3~6 小时上下文膨胀：
+`/flow deliver` 外层串行拉起全新 `run_agy.sh --mode accept-edits` 窗口，自适应拆批与安全边界换窗由 `orchestrator` 决策，`/tmp/orch-<id>/STATE.md` 为唯一交接契约：
 
 ```bash
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --mode accept-edits \
   --cwd "<repo_root>" \
-  --prompt-file "/tmp/orch-<id>/slice-prompt.md"
+  --prompt-file "/tmp/orch-<id>/relay-prompt.md"
 ```
 
-- **切片输入（每片 0% 历史包袱）**：只传交付单元 ID、冻结 `impl.md` 路径、`/tmp/orch-<id>/STATE.md` 路径、当前 `git status`/分支事实、本次切片角色（编码切片 `Slice 1..K` 限 `≤2 waves / ≤4 batches`，或收尾交付切片 `Slice K+1`）及人类新拍板结论（若有）。
-- **退出路由**：
-  - `failure_kind=network|timeout`：从 `STATE.md` + Git 事实原地重跑同一干净切片（最多 2 次瞬态重试，超限按 `BLOCKED` 停机）；
-  - `HANDOFF_STATUS: CONTINUE`：直接启动下一编码切片；
-  - `HANDOFF_STATUS: FUSE | BLOCKED`：更新 Base `blocker`（可选 `dev-flywheel notify-event`），把 `BLOCKER_OR_FUSE` 精确问题交给用户，拿到回答后记录决策并续跑下一切片；
-  - `HANDOFF_STATUS: DONE`：启动全新 `Slice K+1` 收尾交付切片（整 diff 只读复审 → 质量门禁 → 并行上线文档/测试用例 → L1 及可选缺口补齐 → `deploy_test` / L2 门禁）。
+- **输入**：交付单元 ID、冻结 `impl.md`、同 SHA `baseline.md` / `pre-impl-hazards.md`（若有）、`STATE.md`、当前 `git status`/分支、角色（编码接力或收尾交付）及人类新拍板（若有）；不设波次/批次上限。
+- **退出路由（直读 `STATE.md` 顶层 `状态`）**：
+  - `failure_kind=network|timeout`：按 `STATE.md` + Git 事实原地重跑（最多 2 次，超限按 `BLOCKED` 停机）；
+  - `状态: CONTINUE`：拉起下一全新 `run_agy.sh` 指向同一 `STATE.md`；
+  - `状态: FUSE | BLOCKED`：将 `阻塞/待拍板` 写入 Base `blocker`（可选 `dev-flywheel notify-event`）交用户决断，答复后记决策续跑；
+  - `状态: DONE`：拉起全新 `run_agy.sh` 执行收尾交付（整 diff 复审 → 质量门禁 → 并行上线文档/用例 → L1 及缺口补齐 → `deploy_test` / L2 门禁）。
