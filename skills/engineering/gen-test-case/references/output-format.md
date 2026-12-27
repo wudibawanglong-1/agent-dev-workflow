@@ -55,12 +55,12 @@ In `requirements-only` mode, use `Code not provided — implementation unverifie
 
 ## 3.5 Executable Matrix Table (for Test Harness / Wiki)
 
-When writing a companion `matrix.md` for an automated test harness or publishing a Markdown table into a Feishu Wiki/Doc, include this machine-parseable summary table (one TC per row, canonical `L1`/`L2`/`L1+L2`/`MANUAL` layers, backticked `L1映射`, and role aliases without real secrets):
+When writing a companion `matrix.md` for an automated test harness or publishing a Markdown table into a Feishu Wiki/Doc, include this machine-parseable summary table: one TC per row, **strictly pure-numeric `TC-<digits>` IDs (`^TC-\d+$`, e.g. `TC-01`, `TC-02`)** in column 1, domain/part/module in separate columns (never `TC-CMS-01` or `TC-A-01`), canonical `L1`/`L2`/`L1+L2`/`MANUAL` layers, backticked `L1映射`, and role aliases without real secrets. Before delivery, verify **parsed ID set == planned ID set** with 0 `UNKNOWN` layers:
 
 ```markdown
-| 用例编号 | 模块 | 场景与边界 | 角色 / 前置条件 | 预期结果（可量化断言） | 验证层级 | L1映射 |
-|---|---|---|---|---|---|---|
-| TC-01 | 支付校验 | 拒绝过期支付请求 | `buyer` 提交 `expiresAt` 早于当前时间 1s 的请求 | 返回契约业务错误码与提示，禁止 `-1` 通用兜底；无新增支付记录；无下游消息与 `ERROR` 日志 | L1 | `PaymentServiceTest#rejectsExpiredRequest` |
+| 用例编号 | 所属域/分卷 | 模块 | 场景与边界 | 角色 / 前置条件 | 预期结果（可量化断言） | 验证层级 | L1映射 |
+|---|---|---|---|---|---|---|---|
+| TC-01 | 交易 | 支付校验 | 拒绝过期支付请求 | `buyer` 提交 `expiresAt` 早于当前时间 1s 的请求 | 返回契约业务错误码与提示，禁止 `-1` 通用兜底；无新增支付记录；无下游消息与 `ERROR` 日志 | L1 | `PaymentServiceTest#rejectsExpiredRequest` |
 ```
 
 ## 4. Detailed Test Cases

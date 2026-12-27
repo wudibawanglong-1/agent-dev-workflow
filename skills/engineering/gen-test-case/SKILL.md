@@ -92,7 +92,7 @@ Read [references/output-format.md](references/output-format.md) for the default 
 
 Each case must include:
 
-- Stable case ID and behavior-focused title
+- Stable pure-numeric case ID (`TC-<digits>`, e.g. `TC-01`, `TC-02`; never embed domain/part prefixes in the ID column — put domain/module/part in separate columns) and behavior-focused title
 - Priority and chosen test level
 - Requirement source, code evidence, and existing/recommended automated test mapping (`L1映射`, e.g. `` `XxxTest#method` ``) when code is in scope
 - Expectation basis: requirement, contract, standard, user-provided assumption, or `provisional implementation behavior — not a business expectation`
@@ -116,6 +116,6 @@ Do not invent credentials, production data, error codes, thresholds, UI text, en
 - Cases do not duplicate the same behavior without a distinct risk or test level.
 - Test data contains no real secrets or personal data.
 - The output distinguishes known facts, reasonable inferences, and unresolved assumptions.
-- Document sections, stable IDs, layer counts, and source links match the generated cases (and when publishing to a Base, table names, field order, and row counts match).
-- When the repository includes a matrix validator / secret-leak checker, validate the companion `matrix.md` (0 `UNKNOWN` layers, 0 leak hits) before delivery.
+- Document sections, stable pure-numeric `TC-<digits>` IDs, layer counts, and source links match the generated cases (and when publishing to a Base, table names, field order, and row counts match).
+- When the repository includes a matrix validator / secret-leak checker, validate the companion `matrix.md` before delivery: **parsed `TC-<digits>` ID set == planned ID set** (0 unparsed IDs), **0 `UNKNOWN` layers**, and **0 leak hits**.
 - Only perform browser-driven Base UI column-width/row-height styling when the user explicitly asks to polish a Base view.
