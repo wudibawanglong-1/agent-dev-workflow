@@ -46,7 +46,7 @@
 | `req_id` | Text | 需求/单据编号（多阶段分卷可共享同一 `req_id`） |
 | `title` | Text | 交付单元短标题 |
 | `status` | SingleSelect | `DESIGN` \| `READY` \| `DELIVERING` \| `TESTING` \| `RELEASED` \| `CLOSED` \| `CANCELLED`（写入传单元素数组如 `["READY"]`） |
-| `workspace_url` | URL / Text | `活跃需求/<deliverable_id> <title>` Wiki 节点纯文本 URL（`https://...`，**严禁**写入 Markdown `[url](url)` 链接） |
+| `workspace_url` | URL / Text | `活跃需求/<deliverable_id> <title>` Wiki 节点纯文本 URL（`https://...`，**严禁**写入 Markdown `[url](url)` 链接；注意飞书回读文本列时可能自动转为 `[https://...](https://...)`，解析时须剥离 Markdown 链接外壳） |
 | `impl_ref` | Text | 已确认封板的实施方案链接与修订号（如 `<url> @rev:<revision_id>`） |
 | `targets` | Text | 目标仓库/分支/已验 SHA（如 `repo-a@feat/xxx (abc1234)`） |
 | `blocker` | Text | 命中 4 类停机条件时写入 `[类型] 原因｜下一步`；恢复推进时传 `null` 清空 |
@@ -78,11 +78,14 @@ lark-cli base +record-batch-update \
 # 3) 列出 / 创建 / 移动 Wiki 节点
 lark-cli wiki +node-list --space-id "$SPACE_ID" --parent-node-token "$ACTIVE_FOLDER_TOKEN" --as user
 lark-cli wiki +node-create --parent-node-token "$ACTIVE_FOLDER_TOKEN" --title "<deliverable_id> <title>" --as user
-lark-cli wiki +move --node-token "<deliverable_node_token>" --target-parent-token "<yyyymm_node_token>" --as user
+# 注意：wiki +move 不支持 --space-id，切勿传入 --space-id，仅传 --node-token 与 --target-parent-token
+lark-cli wiki +move --node-token "<deliverable_node_token>" --target-parent-token "<yyyymm_node_token>" --as user --format json
 
 # 4) 读取实施方案最新内容与 revision_id（默认 --revision-id -1）
 lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 ```
+
+> **回读解析防坑（`workspace_url` / `impl_ref`）**：飞书多维表格在回读文本列时会自动将纯 URL 渲染为 Markdown 链接 `[https://...](https://...)`。解析从 Base 读回的 `workspace_url` 或 `impl_ref` 时，须先剥离 Markdown `[text](url)` 包装提取真实裸 URL，再传给 `lark-cli` 或下游技能。
 
 ## 4. 轻量化下游交接契约与 `deploy_test` 插槽
 
@@ -99,4 +102,24 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 | `status` | 查询并返回当前部署/流水线状态（仅作过程观测，不作为发布完成凭证） |
 | `verify-rollout` | 实时查询测试环境运行镜像/SHA 并与 `targets` 比对，未匹配则不得进入 L2 PASS 或 `TESTING` |
 
+> **可选 L1 未映射用例缺口补齐**：在 `$gen-test-case` 生成 `matrix.md` 并完成首轮 L1 集成测试后、调用 `matrix_report_cmd` 门禁前，若 `matrix.md` 仍存在未映射到测试方法或证据的 L1 范围 `TC-*` 行，可追加一次定向补齐（补充/绑定对应 L1 自动化测试，或显式注明 `BLOCKED`/`SKIPPED` 客观原因），避免因漏映射导致 `UNKNOWN > 0`。
+
 > **可选事件通知**：若本机已安装 `dev-flywheel`，`/flow deliver` 在达成提测里程碑（`TESTING`）、命中决策熔断或执行阻塞（`BLOCKED`）时，可调用 `dev-flywheel notify-event --title "<标题>" --status <ok|warn|error> --deliverable "<deliverable_id>" --body "<摘要>"` 发送本人私聊提醒。
+
+## 5. 串行多 AGY 切片接力（Serial Multi-AGY Relay）调用参考
+
+中大型需求（`>2` 批次）由 `/flow deliver` 在外层串行拉起全新 `run_agy.sh --mode accept-edits` 切片，避免单窗口 3~6 小时上下文膨胀：
+
+```bash
+~/.agents/skills/agy/scripts/run_agy.sh \
+  --mode accept-edits \
+  --cwd "<repo_root>" \
+  --prompt-file "/tmp/orch-<id>/slice-prompt.md"
+```
+
+- **切片输入（每片 0% 历史包袱）**：只传交付单元 ID、冻结 `impl.md` 路径、`/tmp/orch-<id>/STATE.md` 路径、当前 `git status`/分支事实、本次切片角色（编码切片 `Slice 1..K` 限 `≤2 waves / ≤4 batches`，或收尾交付切片 `Slice K+1`）及人类新拍板结论（若有）。
+- **退出路由**：
+  - `failure_kind=network|timeout`：从 `STATE.md` + Git 事实原地重跑同一干净切片（最多 2 次瞬态重试，超限按 `BLOCKED` 停机）；
+  - `HANDOFF_STATUS: CONTINUE`：直接启动下一编码切片；
+  - `HANDOFF_STATUS: FUSE | BLOCKED`：更新 Base `blocker`（可选 `dev-flywheel notify-event`），把 `BLOCKER_OR_FUSE` 精确问题交给用户，拿到回答后记录决策并续跑下一切片；
+  - `HANDOFF_STATUS: DONE`：启动全新 `Slice K+1` 收尾交付切片（整 diff 只读复审 → 质量门禁 → 并行上线文档/测试用例 → L1 及可选缺口补齐 → `deploy_test` / L2 门禁）。

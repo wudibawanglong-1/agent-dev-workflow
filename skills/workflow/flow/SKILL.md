@@ -47,26 +47,22 @@ metadata:
    - 存在更新的 `revision_id` → 做语义 diff：仅措辞/排版微调则静默更新 `impl_ref` 后继续；若涉及外部契约、DB/索引、业务不变量或分期边界变更，立即停机交用户确认后再更新 `impl_ref`。
 4. 更新 Base：`status=["DELIVERING"]`、`blocker=null`。
 
-### 2.2 自动推进交付序列（幂等前置清单）
+### 2.2 串行多 AGY 切片接力交付（极薄外层主控，0 上下文压缩）
 
-适配器命令与技能优先取 `feishu.json` 的 `adapters` 字段，缺失时回退到本地工作区/全局规则的快捷路由：
+适配器命令与技能优先取 `feishu.json` 的 `adapters` 字段，缺失时回退到本地工作区/全局规则的快捷路由。`/flow deliver` 充当**极薄外层接力控制器**（3~6 小时长任务零上下文压缩）：**小需求（`≤2` 批/极小范围）可在单切片内直接完成**；**中大型需求（`>2` 批）串行循环拉起全新 `run_agy.sh --mode accept-edits` 切片**（每片 0% 历史包袱，启动即读 Base/冻结 `impl.md` + `/tmp/orch-<id>/STATE.md` + `git status`，调用模板见 `references/delivery-contract.md`）：
 
 1. **分支与工作区就绪**：确保干净特性分支/worktree 已就绪；新创建或变更目标仓/分支时回写 Base `targets`（如 `<repo>@<branch>`）。
-2. **编码与验收闭环（`orchestrator`）**：执行 `orchestrator` 编码、审查与合入推送闭环。**仅当**封板实施稿 `未决项 == 0` 且仓库范围清晰时，可跳过机械 Plan 确认直接推进；否则暂停请用户确认拆批/计划。
-3. **上线文档 + 测试用例并行生成**：特性分支已 push 后，并行派发：
-   - 上线文档（`adapters.release_doc_skill`）：输出至 `workspace_url` 下；
-   - 测试用例（`adapters.qa_cases_skill`，默认 `gen-test-case`）：飞书用例写入 `workspace_url` 下，机读纯数字 `TC-<digits>` 矩阵落盘至 `<test_dir_root>/<deliverable_id>/matrix.md`。
-4. **L1 本地集成测试**：使用 `<test_dir_root>/<deliverable_id>/context-pack.md`（若配置 `adapters.context_pack_cmd` 则先生成）与 `matrix.md` 执行 `adapters.l1_skill`（需在独立 worktree 或干净工作区验证，防止并发构测冲突与脏树泄漏）。
-5. **可插拔 `deploy_test` 三动作槽位**：若配置了 `adapters.deploy_test_cmd` 且可执行，按序执行三动作：
-   - `submit`：**硬锁定 `test` 分支 + 白名单校验，严禁触碰 `prod`**；
-   - `status`：查询流水线状态；
-   - `verify-rollout`：**必须校验测试环境实时运行镜像/SHA**，严禁凭合入成功或流水线绿灯推断已部署。
-   未配置或需人工触发时，按下方「执行阻塞」停机写明人工动作后继续。
-6. **L2 测试环境黑盒验证**：先跑 0-Token `adapters.preflight_cmd`（阻塞则直接停机、不拉起执行器），通过后执行 `adapters.l2_skill`。**仅当同时满足**以下三条件才认定 PASS：
-   - `adapters.matrix_report_cmd --require-pass` 通过；
-   - 矩阵 `UNKNOWN == 0`；
-   - 实测环境已部署 SHA 与 `targets` 一致。
-7. **提测落账**：**仅在**测试环境 `verify-rollout` 通过且必跑验证全部 PASS 后，写回 Base：`status=["TESTING"]`、`提测日期=<当日日期>`、`blocker=null`（绝不把 git push、L1 通过或提单动作误记为提测）。
+2. **编码切片循环（`Slice 1..K`，`orchestrator` 切片模式）**：每切片预算 `≤2` 波次或 `≤4` 批次（封板 `impl.md` 满足 `未决项 == 0` 且范围清晰时免机械 Plan 确认），读取返回的 `HANDOFF` 块与 `run_agy.sh` 退出态路由：
+   - `HANDOFF_STATUS: CONTINUE` → 立即拉起下一全新 `run_agy.sh` 切片继续推进；
+   - `failure_kind=network|timeout` → 基于 `STATE.md` + Git 事实原地重跑同一干净切片（最多 **2 次**瞬态重试）；
+   - `HANDOFF_STATUS: FUSE | BLOCKED` → 立即停机，写 `blocker` 到飞书 Base（可选调 `dev-flywheel notify-event`），把精确问题呈交用户；用户回复后记录决策再拉起下一切片；
+   - `HANDOFF_STATUS: DONE` → 进入收尾交付切片。
+3. **收尾交付切片（`Slice K+1`，全新 `run_agy.sh`）**：串行推进交付闭环：
+   - **整 diff 只读复审与质量门禁**：对特性分支整 diff 执行只读验收与仓内质量门禁，确认已 push。
+   - **上线文档 + 测试用例并行生成**：并行派发 `adapters.release_doc_skill`（写至 `workspace_url` 下）与 `adapters.qa_cases_skill`（默认 `gen-test-case`，飞书用例写至 `workspace_url` 下，纯数字 `TC-<digits>` 矩阵落盘 `<test_dir_root>/<deliverable_id>/matrix.md`）。
+   - **L1 本地集成测试 + 可选缺口补齐**：使用 `<test_dir_root>/<deliverable_id>/context-pack.md`（若配置 `adapters.context_pack_cmd` 则先生成）与 `matrix.md` 在独立 worktree/干净工作区执行 `adapters.l1_skill`；若 `matrix.md` 存在未映射 L1 用例行，按需做一次定向补齐（详见 `references/delivery-contract.md`）。
+   - **可插拔 `deploy_test` 与 L2 黑盒验证**：若配置 `adapters.deploy_test_cmd` 则按序执行 `submit`（硬锁 `test` + 白名单，禁碰 `prod`）→ `status` → `verify-rollout`（实查测试环境运行镜像/SHA）；未配置或需人工触发则按 `BLOCKED` 停机。L2 先跑 0-Token `adapters.preflight_cmd`，通过后再跑 `adapters.l2_skill`；**仅当同时满足** `adapters.matrix_report_cmd --require-pass` 通过、`UNKNOWN == 0`、实测已部署 SHA 与 `targets` 一致时认定 PASS。
+4. **提测落账**：**仅在**测试环境 `verify-rollout` 通过且必跑验证全部 PASS 后，写回 Base：`status=["TESTING"]`、`提测日期=<当日日期>`、`blocker=null`（绝不把 git push、L1 通过或提单动作误记为提测）。
 
 ### 2.3 四类精确停机条件
 
@@ -87,7 +83,7 @@ metadata:
 
 1. **人工确认上线事实**：必须向用户核实生产已上线及准确上线日期（**严禁**凭分支合并或测试通过自动推断生产发布）。
 2. **更新台账**：回写 Base：`status=["CLOSED"]`、`上线日期=<确认上线日期>`、`blocker=null`。
-3. **归档 Wiki 节点**：按 `archive_month_format`（默认 `%Y%m`）在 `space_id` 根目录查找对应 `YYYYMM` 归档节点（不存在则创建），执行 `lark-cli wiki +move --as user` 将 `<deliverable_id>` 节点从 `活跃需求` 移入 `YYYYMM` 下。
+3. **归档 Wiki 节点**：按 `archive_month_format`（默认 `%Y%m`）在 `space_id` 根目录查找对应 `YYYYMM` 归档节点（不存在则创建），执行 `lark-cli wiki +move --node-token <src> --target-parent-token <dst> --as user --format json`（**切勿传 `--space-id`**）将 `<deliverable_id>` 节点从 `活跃需求` 移入 `YYYYMM` 下。
 4. **明确不做的两件事**：
    - **不强制删除**本地 Git worktree（交由 `worktree.sh land` 或用户自行清理，避免误删未推送工作）；
    - **不自动关闭**生产发布观测（`adapters.release_watch_skill` 按其自身观测周期独立结项）。
