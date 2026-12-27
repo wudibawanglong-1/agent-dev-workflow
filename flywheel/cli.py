@@ -312,6 +312,20 @@ def cmd_dirty(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_baseline(_args: argparse.Namespace) -> int:
+    """Mark all currently scanned historical runs as evaluated so daily ticks only inspect fresh runs."""
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    store = StateStore(cfg.db_path)
+    marked = 0
+    for r in store.list_runs(status="scanned", limit=1000):
+        step = json.loads(r["cursor_json"] or "{}").get("max_step", 0)
+        store.mark_run_status(r["source"], r["source_id"], "evaluated", evaluated_cursor=step)
+        marked += 1
+    print(json.dumps({"baselined_runs": marked}, ensure_ascii=False))
+    return 0
+
+
 def cmd_show(args: argparse.Namespace) -> int:
     prop = StateStore(load_config().db_path).get_proposal(args.proposal_id)
     if not prop:
@@ -376,6 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.set_defaults(func=cmd_install_launchd)
 
     sub.add_parser("dirty", help="Show uncommitted Mode B edits").set_defaults(func=cmd_dirty)
+    sub.add_parser("baseline", help="Mark existing scanned runs as evaluated baseline").set_defaults(func=cmd_baseline)
 
     shp = sub.add_parser("show", help="Show local proposal details & evidence")
     shp.add_argument("proposal_id")
