@@ -48,7 +48,7 @@
 | `status` | SingleSelect | `DESIGN` \| `READY` \| `DELIVERING` \| `TESTING` \| `RELEASED` \| `CLOSED` \| `CANCELLED`（写入传单元素数组如 `["READY"]`） |
 | `workspace_url` | URL / Text | `活跃需求/<deliverable_id> <title>` Wiki 节点纯文本 URL（`https://...`，**严禁**写入 Markdown `[url](url)` 链接；注意飞书回读文本列时可能自动转为 `[https://...](https://...)`，解析时须剥离 Markdown 链接外壳） |
 | `impl_ref` | Text | 已确认封板的实施方案链接与修订号（如 `<url> @rev:<revision_id>`） |
-| `targets` | Text | 目标仓库/分支/已验 SHA（如 `repo-a@feat/xxx (abc1234)`） |
+| `targets` | Text | 目标仓库/分支与双 SHA（零新增列）：`repo-a@feat/xxx (feature=<feature_sha>, deploy=<deploy_sha>)` |
 | `blocker` | Text | 命中 4 类停机条件时写入 `[类型] 原因｜下一步`；恢复推进时传 `null` 清空 |
 | `提测日期` | DateTime | **仅在** `test` 环境 `verify-rollout` + 必跑验证 PASS 后写入（`YYYY-MM-DD 00:00`） |
 | `上线日期` | DateTime | **仅在** 用户确认生产已上线后写入（`YYYY-MM-DD 00:00`） |
@@ -98,28 +98,35 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 
 | 子命令 | 契约要求 |
 |---|---|
-| `submit` | 白名单校验目标服务/任务；硬锁定目标分支为 `test`；校验特性提交已是 `test` 祖先；硬拒绝任何 `prod` 请求 |
+| `submit` | 白名单校验目标服务/任务；硬锁定目标分支为 `test`；负责合入 `test` 或校验 `feature_sha` 已是 `deploy_sha`（`test` 提交）祖先；硬拒绝任何 `prod` 请求 |
 | `status` | 查询并返回当前部署/流水线状态（仅作过程观测，不作为发布完成凭证） |
-| `verify-rollout` | 实时查询测试环境运行镜像/SHA 并与 `targets` 比对，未匹配则不得进入 L2 PASS 或 `TESTING` |
+| `verify-rollout` | 校验 `feature_sha` 为 `deploy_sha` 祖先 **且** 实时查询测试环境运行镜像 == `deploy_sha`（未配 CI 适配器时也允许人工合入/部署后借此证据闭环，避免死锁） |
 
-> **可选 L1 未映射用例缺口补齐**：在 `$gen-test-case` 生成 `matrix.md` 并完成首轮 L1 集成测试后、调用 `matrix_report_cmd` 门禁前，若 `matrix.md` 仍存在未映射到测试方法或证据的 L1 范围 `TC-*` 行，可追加一次定向补齐（补充/绑定对应 L1 自动化测试，或显式注明 `BLOCKED`/`SKIPPED` 客观原因），避免因漏映射导致 `UNKNOWN > 0`。
+> **可选 L1 未映射用例缺口补齐**：在 `$gen-test-case` 生成 `matrix.md` 并完成首轮 L1 集成测试后、调用 `matrix_report_cmd` 门禁前，若 `matrix.md` 仍存在未映射到测试方法或证据的 L1 范围 `TC-*` 行，可追加一次定向补齐（补充/绑定对应 L1 自动化测试，或显式注明 `BLOCKED`/`SKIPPED` 客观原因），避免因漏映射导致 `UNKNOWN > 0`；**若补齐修改或新增了测试代码，必须重跑构测并 commit/push，同时刷新 `feature_sha` 后再执行 `deploy_test` / `verify-rollout`**。
 
 > **可选事件通知**：若本机已安装 `dev-flywheel`，`/flow deliver` 在达成提测里程碑（`TESTING`）、命中决策熔断或执行阻塞（`BLOCKED`）时，可调用 `dev-flywheel notify-event --title "<标题>" --status <ok|warn|error> --deliverable "<deliverable_id>" --body "<摘要>"` 发送本人私聊提醒。
 
 ## 5. 串行多 AGY 自适应接力（Serial Multi-AGY Relay）调用参考
 
-`/flow deliver` 外层串行拉起全新 `run_agy.sh --mode accept-edits` 窗口，自适应拆批与安全边界换窗由 `orchestrator` 决策，`/tmp/orch-<id>/STATE.md` 为唯一交接契约：
+`/flow deliver` 外层串行拉起全新 `run_agy.sh --mode accept-edits` 窗口，自适应拆批与安全边界换窗由 `orchestrator` 决策，按 `(deliverable_id, repo)` 显式解析的 `<orch_dir>/STATE.md`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`）为唯一交接契约：
 
 ```bash
+# 编码接力窗口（编辑代码，保留 Java Hook）
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --mode accept-edits \
   --cwd "<repo_root>" \
-  --prompt-file "/tmp/orch-<id>/relay-prompt.md"
+  --prompt-file "<orch_dir>/relay-prompt.md"
+
+# 收尾交付窗口（非直接编改 Java 时传 --skip-java-hook 防 Stop Hook 误触发）
+~/.agents/skills/agy/scripts/run_agy.sh \
+  --mode accept-edits --skip-java-hook \
+  --cwd "<repo_root>" \
+  --prompt-file "<orch_dir>/tail-prompt.md"
 ```
 
-- **输入**：交付单元 ID、冻结 `impl.md`、同 SHA `baseline.md` / `pre-impl-hazards.md`（若有）、`STATE.md`、当前 `git status`/分支、角色（编码接力或收尾交付）及人类新拍板（若有）；不设波次/批次上限。
-- **退出路由（直读 `STATE.md` 顶层 `状态`）**：
-  - `failure_kind=network|timeout`：按 `STATE.md` + Git 事实原地重跑（最多 2 次，超限按 `BLOCKED` 停机）；
-  - `状态: CONTINUE`：拉起下一全新 `run_agy.sh` 指向同一 `STATE.md`；
-  - `状态: FUSE | BLOCKED`：将 `阻塞/待拍板` 写入 Base `blocker`（可选 `dev-flywheel notify-event`）交用户决断，答复后记决策续跑；
-  - `状态: DONE`：拉起全新 `run_agy.sh` 执行收尾交付（整 diff 复审 → 质量门禁 → 并行上线文档/用例 → L1 及缺口补齐 → `deploy_test` / L2 门禁）。
+- **输入与恢复前置**：显式传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md`（同 SHA 附 `baseline.md` / `pre-impl-hazards.md`）、`STATE.md`、角色（编码接力或收尾交付）及人类新拍板；启动前核验 repo、branch、`impl_ref` 版本与 Git 祖先关系。若 `STATE.md` 已是 `DONE` 且匹配当前 `HEAD`、`impl_ref` 与空 worktree 则短路编码；从 `FUSE`/`BLOCKED` 恢复前先将人工拍板写入 `common.md` 并清空 `STATE.md` 过期 `阻塞/待拍板`。
+- **严格有序退出路由**（每次 `run_agy.sh` 返回后按 ①→④ 判定）：
+  1. 先查 wrapper `exit` / `failure_kind`，并跑 `worktree.sh list` 确认无残留存活写入者；
+  2. `failure_kind=network|timeout` 在核对 worktree/Git 干净后最多新窗重试 **2 次**；`quota` 或其他非瞬态 `exit != 0` 立即 `BLOCKED` 停机（**严禁**落入过期 `CONTINUE`；本次新鲜写入的 `FUSE`/`BLOCKED` 仍正常停机）；
+  3. 仅当 `STATE.md` 存在、`checkpoint: FINAL` 匹配当前 `relay_id` 且有进展（`HEAD` 或批次表推进；连续 ≥2 次零进展 `CONTINUE` → `BLOCKED`）时，才接受 `CONTINUE`（拉新窗）或 `DONE`（进入收尾交付）；
+  4. 收尾交付与编码 `DONE` 解耦：同 `HEAD` 已过 `orchestrator` 整 diff 复审则跳过重复复审；Wiki 子节点先查后建、复用匹配 SHA 证据，已满足的 `TESTING` 直接短路并保留原 `提测日期`。

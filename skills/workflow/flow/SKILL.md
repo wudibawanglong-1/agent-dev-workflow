@@ -41,7 +41,7 @@ metadata:
 ### 2.1 启动对账与版本安全门禁
 
 1. 读取配置与 Base 行（校验行存在、`impl_ref` 非空；若状态已是 `CLOSED`/`CANCELLED` 则停止确认）。
-2. **外部真相对账**：核对 Git 分支/worktree/`HEAD`/远端 push 状态、现有测试目录产物（`<test_dir_root>/<deliverable_id>/`，`test_dir_root` 默认 `/tmp/flow-test` 或取自配置 `adapters.test_dir_root`），以及 `preflight_cmd` 可用性，跳过已满足且 SHA 一致的步骤。
+2. **外部真相对账**：按 `(deliverable_id, repo)` 显式解析 `<orch_dir>`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`），核对仓库、分支、Git 祖先关系、worktree/`HEAD`/远端 push 状态、现有测试目录产物（`<test_dir_root>/<deliverable_id>/`，`test_dir_root` 默认 `/tmp/flow-test` 或取自配置 `adapters.test_dir_root`）以及 `preflight_cmd` 可用性；编码 `DONE` 与收尾交付分别对账，已满足的 `TESTING` 凭匹配 SHA 证据直接短路并**保留原 `提测日期`**。
 3. **实施稿修订安全门禁（防静默按未审版本编码）**：通过 `lark-cli docs +fetch` 拉取最新 `技术实施方案` 并比对 `revision_id` 与 Base `impl_ref`：
    - 修订号一致 → 直接继续；
    - 存在更新的 `revision_id` → 做语义 diff：仅措辞/排版微调则静默更新 `impl_ref` 后继续；若涉及外部契约、DB/索引、业务不变量或分期边界变更，立即停机交用户确认后再更新 `impl_ref`。
@@ -51,18 +51,18 @@ metadata:
 
 适配器优先取 `feishu.json` `adapters`，缺省回退本地快捷路由。`/flow deliver` 充当极薄外层控制器，自适应拆批与安全边界换窗交由 `orchestrator` 决策（清晰任务自然单窗跑完；仅在 `orchestrator` 安全边界换窗时串行拉起新 `run_agy.sh --mode accept-edits`，见 `references/delivery-contract.md`）：
 
-1. **分支与基线就绪**：确保干净特性分支/worktree 就绪，新创建或变更目标仓/分支时回写 Base `targets`。若存在与当前基线同 SHA 的 `baseline.md` / `pre-impl-hazards.md`（如来自 `prd-to-design`），一并传入 `orchestrator` 供 R0 复用。
-2. **编码接力循环（`orchestrator` 自适应换窗）**：传入冻结 `impl.md`（`未决项 == 0` 且范围清晰时免 Plan 确认）与 `/tmp/orch-<id>/STATE.md`。每次 `run_agy.sh` 返回后，**直读 `STATE.md` 顶层 `状态`** 与退出态路由：
-   - `状态: CONTINUE` → 拉起下一全新 `run_agy.sh` 指向同一 `STATE.md`；
-   - `failure_kind=network|timeout` → 基于 `STATE.md` + Git 事实原地重跑同窗口（最多 **2 次**瞬态重试）；
-   - `状态: FUSE | BLOCKED` → 停机，将 `STATE.md` `阻塞/待拍板` 写入 Base `blocker`（可选 `dev-flywheel notify-event`）并询问用户；回复后记决策再续跑；
-   - `状态: DONE` → 进入收尾交付。
-3. **收尾交付（Delivery Tail，全新 `run_agy.sh`）**：串行推进交付闭环：
-   - **整 diff 只读复审与质量门禁**：对特性分支整 diff 执行只读验收与仓内质量门禁，确认已 push。
-   - **上线文档 + 测试用例并行生成**：并行派发 `adapters.release_doc_skill`（写至 `workspace_url` 下）与 `adapters.qa_cases_skill`（默认 `gen-test-case`，飞书用例写至 `workspace_url` 下，纯数字 `TC-<digits>` 矩阵落盘 `<test_dir_root>/<deliverable_id>/matrix.md`）。
-   - **L1 本地集成测试 + 可选缺口补齐**：使用 `<test_dir_root>/<deliverable_id>/context-pack.md`（若配置 `adapters.context_pack_cmd` 则先生成）与 `matrix.md` 在独立 worktree/干净工作区执行 `adapters.l1_skill`；若 `matrix.md` 存在未映射 L1 用例行，按需做一次定向补齐（详见 `references/delivery-contract.md`）。
-   - **可插拔 `deploy_test` 与 L2 黑盒验证**：若配置 `adapters.deploy_test_cmd` 则按序执行 `submit`（硬锁 `test` + 白名单，禁碰 `prod`）→ `status` → `verify-rollout`（实查测试环境运行镜像/SHA）；未配置或需人工触发则按 `BLOCKED` 停机。L2 先跑 0-Token `adapters.preflight_cmd`，通过后再跑 `adapters.l2_skill`；**仅当同时满足** `adapters.matrix_report_cmd --require-pass` 通过、`UNKNOWN == 0`、实测已部署 SHA 与 `targets` 一致时认定 PASS。
-4. **提测落账**：**仅在**测试环境 `verify-rollout` 通过且必跑验证全部 PASS 后，写回 Base：`status=["TESTING"]`、`提测日期=<当日日期>`、`blocker=null`（绝不把 git push、L1 通过或提单动作误记为提测）。
+1. **分支与基线就绪**：确保干净特性分支/worktree 就绪，核验仓库、分支、`impl_ref` 与 Git 祖先关系，新创建或更新目标时回写 Base `targets`（同一文本列区分 `feature_sha` 与 `deploy_sha`，不增列）。若存在与当前基线同 SHA 的 `baseline.md` / `pre-impl-hazards.md`，一并传入 `orchestrator` 供 R0 复用。
+2. **编码接力循环（`orchestrator` 自适应换窗）**：显式传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md`（`未决项 == 0` 且范围清晰时免 Plan 确认）与 `<orch_dir>/STATE.md`。若 `STATE.md` 已是 `DONE` 且匹配当前 `HEAD`、`impl_ref` 且无活跃 worktree，直接短路跳过编码；从 `FUSE`/`BLOCKED` 恢复时，先将人工拍板写入 `common.md` 并清空 `STATE.md` 过期 `阻塞/待拍板` 再拉起。每次 `run_agy.sh` 返回后**严格按序路由**（详见 `references/delivery-contract.md` §5）：
+   - ① 先检查 wrapper `exit` / `failure_kind` 并确认 `worktree.sh list` 无存活写入者；
+   - ② 瞬态 `network|timeout` 在核对 worktree/Git 干净后最多原地重试 **2 次**新窗；`quota` 或其他非瞬态 `exit != 0` 立即 `BLOCKED` 停机（**严禁**落入过期 `CONTINUE`；新写入的 `FUSE`/`BLOCKED` 仍正常停机）；
+   - ③ 仅当 `STATE.md` 存在、`checkpoint: FINAL` 匹配当前 `relay_id` 且有实质进展（`HEAD` 或批次表推进；连续 ≥2 次零进展 `CONTINUE` → `BLOCKED`）时，才接受 `CONTINUE`（拉新窗）或 `DONE`（进收尾交付）；
+   - ④ 命中 `FUSE | BLOCKED` 写 Base `blocker`（可选 `dev-flywheel notify-event`）停机交用户。
+3. **收尾交付（Delivery Tail，独立于编码 `DONE`，幂等可重放）**：拉起全新 `run_agy.sh --mode accept-edits --skip-java-hook`（仅直接改 Java 时去掉 `--skip-java-hook`），重放前先查 Wiki 子节点复用、查现有部署/rollout 状态并复用匹配 SHA 证据：
+   - **整 diff 只读复审与质量门禁**：若 `orchestrator` 已在同一 `HEAD` SHA 通过整 diff 只读复审则跳过复审，仅核验仓内质量门禁与远端已 push（记 `feature_sha`）。
+   - **上线文档 + 测试用例并行生成**：先按标题查 `workspace_url` 下子节点（存在则复用/更新，禁重复建），并行派发 `adapters.release_doc_skill` 与 `adapters.qa_cases_skill`（默认 `gen-test-case`，纯数字 `TC-<digits>` 矩阵落盘 `<test_dir_root>/<deliverable_id>/matrix.md`）。
+   - **L1 本地集成测试 + 可选缺口补齐**：使用 `<test_dir_root>/<deliverable_id>/context-pack.md`（若配置 `adapters.context_pack_cmd` 则先生成）与 `matrix.md` 在隔离 worktree/干净工作区执行 `adapters.l1_skill`；若缺口补齐修改/新增测试代码，**必须重跑检查 + commit/push + 刷新 `feature_sha`** 后再进入部署与验证。
+   - **可插拔 `deploy_test` 与 L2 黑盒验证**：`test` 分支合并归属 `deploy_test` 适配器（若无适配器则暂停 `BLOCKED` 由人工合入 `test` 并触发部署，回填 `deploy_sha` 后重跑继续）。有适配器时按序执行 `submit`（硬锁 `test` + 白名单，禁碰 `prod`）→ `status` → `verify-rollout`；**放行校验同时要求 `feature_sha` 是 `deploy_sha` 的祖先且实时运行镜像 == `deploy_sha`**（允许人工合入/部署 + rollout 核验通过证据门禁）。L2 先跑 0-Token `adapters.preflight_cmd`，通过后跑 `adapters.l2_skill`；**仅当同时满足** `adapters.matrix_report_cmd --require-pass` 通过、`UNKNOWN == 0` 且上述 `feature_sha`/`deploy_sha` 校验一致时认定 PASS。
+4. **提测落账**：**仅在**测试环境 `verify-rollout`（`feature_sha` 祖先 + 运行镜像 == `deploy_sha`）且必跑验证全部 PASS 后，更新 Base：`status=["TESTING"]`、`targets`（含 `feature_sha` 与 `deploy_sha`）、`提测日期`（仅未设置时写当日，已 `TESTING` 保留原值）、`blocker=null`。
 
 ### 2.3 四类精确停机条件
 
