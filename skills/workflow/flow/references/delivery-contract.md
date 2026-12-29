@@ -25,6 +25,7 @@
   },
   "adapters": {
     "test_dir_root": "/tmp/flow-test",
+    "review_loop_skill": "<optional final dual-review skill, e.g. review-loop>",
     "deploy_test_cmd": "<optional path to 3-action deploy-test CLI>",
     "preflight_cmd": "<optional 0-token test-env preflight command>",
     "context_pack_cmd": "<optional test context-pack command>",
@@ -92,7 +93,7 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 下游技能无需感知 `/flow` 存在；`/flow` 仅在调用边界按以下概念契约收发上下文：
 
 - **Inputs**：`deliverable_id`、`sources`（PRD / `impl_ref`）、`targets`（repo/branch/SHA）、`constraints`（不可越界约束）、`artifacts`（如 `<test_dir_root>/<deliverable_id>/{context-pack.md,matrix.md}`）。
-- **Outputs**：结论枚举 `PASS | FAIL | BLOCKED | SKIPPED`、已验证 `SHA/image`、证据链接/报告路径、未闭项清单。
+- **Outputs**：结论枚举 `PASS | FAIL | FUSE | BLOCKED | SKIPPED`、已验证 `SHA/image`（审查类附 `code_changed`）、证据链接/报告路径、未闭项清单。
 
 **可插拔 3 动作 `deploy_test` 槽位**（未来 GitLab CI API 或其他 CI 工具直接替换同一 CLI 接口）：
 
@@ -129,4 +130,4 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
   1. 先查 wrapper `exit` / `failure_kind`，并跑 `worktree.sh list` 确认无残留存活写入者；
   2. `failure_kind=network|timeout` 在核对 worktree/Git 干净后最多新窗重试 **2 次**；`quota` 或其他非瞬态 `exit != 0` 立即 `BLOCKED` 停机（**严禁**落入过期 `CONTINUE`；本次新鲜写入的 `FUSE`/`BLOCKED` 仍正常停机）；
   3. 仅当 `STATE.md` 存在、`checkpoint: FINAL` 匹配当前 `relay_id` 且有进展（`HEAD` 或批次表推进；连续 ≥2 次零进展 `CONTINUE` → `BLOCKED`）时，才接受 `CONTINUE`（拉新窗）或 `DONE`（进入收尾交付）；
-  4. 收尾交付与编码 `DONE` 解耦：同 `HEAD` 已过 `orchestrator` 整 diff 复审则跳过重复复审；Wiki 子节点先查后建、复用匹配 SHA 证据，已满足的 `TESTING` 直接短路并保留原 `提测日期`。派发上线文档、测试用例生成、L1/L2 验证等需联网只读核查、读本地凭据、写飞书或落盘临时产物的 Codex 任务时，必须传 `--sandbox danger-full-access --skip-java-hook`（仅编写 Java 测试时保留 Hook，纯静态代码审查才用 `--sandbox read-only`）。
+  4. 收尾交付与编码 `DONE` 解耦：外层收尾窗口保持 `--skip-java-hook`（仅在 `review-loop` Fixer 改 Java 时用 `--hook-files` 局部启用 Hook，或在改码后显式跑门禁）。未启用 `adapters.review_loop_skill` 且同 `HEAD` 已过 `orchestrator` 整 diff 复审则跳过重复复审；若启用 `review_loop_skill`（派发 `orchestrator` 时已注明跳过 Step 5 整 diff 复审；按无头契约运行，`--committed-only --rounds 2`，透传 `<orch_dir>/{impl.md,common.md}` 与 `--out-dir <orch_dir>/review-loop/`）且返回 `code_changed=true`，须重跑构测/门禁 + commit/push 并刷新 `feature_sha`（返回 `FUSE`/`BLOCKED` 写 `blocker` 停机）。Wiki 子节点先查后建、复用匹配 SHA 证据，已满足的 `TESTING` 直接短路并保留原 `提测日期`。派发上线文档、测试用例生成、L1/L2 验证等需联网只读核查、读本地凭据、写飞书或落盘临时产物的 Codex 任务时，必须传 `--sandbox danger-full-access --skip-java-hook`（仅编写 Java 测试时保留 Hook，纯静态代码审查才用 `--sandbox read-only`）。
