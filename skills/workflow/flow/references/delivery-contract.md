@@ -129,4 +129,4 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
   1. 先查 wrapper `exit` / `failure_kind`，并跑 `worktree.sh list` 确认无残留存活写入者；
   2. `failure_kind=network|timeout` 在核对 worktree/Git 干净后最多新窗重试 **2 次**；`quota` 或其他非瞬态 `exit != 0` 立即 `BLOCKED` 停机（**严禁**落入过期 `CONTINUE`；本次新鲜写入的 `FUSE`/`BLOCKED` 仍正常停机）；
   3. 仅当 `STATE.md` 存在、`checkpoint: FINAL` 匹配当前 `relay_id` 且有进展（`HEAD` 或批次表推进；连续 ≥2 次零进展 `CONTINUE` → `BLOCKED`）时，才接受 `CONTINUE`（拉新窗）或 `DONE`（进入收尾交付）；
-  4. 收尾交付与编码 `DONE` 解耦：同 `HEAD` 已过 `orchestrator` 整 diff 复审则跳过重复复审；Wiki 子节点先查后建、复用匹配 SHA 证据，已满足的 `TESTING` 直接短路并保留原 `提测日期`。
+  4. 收尾交付与编码 `DONE` 解耦：同 `HEAD` 已过 `orchestrator` 整 diff 复审则跳过重复复审；Wiki 子节点先查后建、复用匹配 SHA 证据，已满足的 `TESTING` 直接短路并保留原 `提测日期`。派发上线文档、测试用例生成、L1/L2 验证等需联网只读核查、读本地凭据、写飞书或落盘临时产物的 Codex 任务时，必须传 `--sandbox danger-full-access --skip-java-hook`（仅编写 Java 测试时保留 Hook，纯静态代码审查才用 `--sandbox read-only`）。
