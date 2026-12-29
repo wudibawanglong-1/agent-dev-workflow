@@ -12,7 +12,7 @@ Generate actionable, evidence-backed test cases from the available requirements 
 - Produce test cases, a traceability matrix, and material requirement/code gaps.
 - Inspect code and existing tests, but do not modify them unless the user separately asks for implementation.
 - Publish the deliverable to a **Feishu Doc/Wiki** by default (structured Markdown with an executable matrix table; read [references/output-format.md](references/output-format.md)). Only publish to a Feishu Base when the user explicitly asks for a Base/多维表格 or supplies a Base URL (read [references/base-output.md](references/base-output.md)).
-- When the repository provides an automated test-matrix harness, follow its local adapter rules and save a companion copy of the executable matrix in `/tmp/` so downstream integration/env-verify skills can ingest it directly.
+- When the repository provides an automated test-matrix harness, read and follow its local adapter rules, and save a companion copy of the executable matrix under `<test_dir_root>/<deliverable_id>/matrix.md` (or `/tmp/flow-test/<deliverable_id>/matrix.md` fallback) so downstream integration/env-verify skills can ingest it directly.
 - Destination rules:
   - If the user supplies a target Feishu Doc/Wiki URL specifically for test cases, update it (or create a child Doc/Wiki node under a supplied requirement/folder Wiki so source docs are never overwritten).
   - If the user supplies a Base URL or asks for a Base, create/update that Base.
