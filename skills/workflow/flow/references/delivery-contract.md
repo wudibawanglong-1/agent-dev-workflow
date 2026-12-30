@@ -46,11 +46,11 @@
 | `deliverable_id` | Text（主列） | 独立发版交付单元唯一键（幂等检索键） |
 | `req_id` | Text | 需求/单据编号（多阶段分卷可共享同一 `req_id`） |
 | `title` | Text | 交付单元短标题 |
-| `status` | SingleSelect | `DESIGN` \| `READY` \| `DELIVERING` \| `TESTING` \| `RELEASED` \| `CLOSED` \| `CANCELLED`（写入传单元素数组如 `["READY"]`） |
+| `status` | SingleSelect | `DESIGN` \| `READY` \| `DELIVERING` \| `TESTING` \| `CLOSED` \| `CANCELLED`（写入传单元素数组如 `["READY"]`；历史遗留 `RELEASED` 视作已上线事实，禁自动降级） |
 | `workspace_url` | URL / Text | `活跃需求/<deliverable_id> <title>` Wiki 节点纯文本 URL（`https://...`，**严禁**写入 Markdown `[url](url)` 链接；注意飞书回读文本列时可能自动转为 `[https://...](https://...)`，解析时须剥离 Markdown 链接外壳） |
-| `impl_ref` | Text | 已确认封板的实施方案链接与修订号（如 `<url> @rev:<revision_id>`） |
-| `targets` | Text | 目标仓库/分支与双 SHA（零新增列）：`repo-a@feat/xxx (feature=<feature_sha>, deploy=<deploy_sha>)` |
-| `blocker` | Text | 命中 4 类停机条件时写入 `[类型] 原因｜下一步`；恢复推进时传 `null` 清空 |
+| `impl_ref` | Text | 已确认封板的实施方案链接与修订号（如 `<url> @rev:<revision_id>`；同批涉及多卷 SSOT 时逐份列出并核对） |
+| `targets` | Text | 目标仓库/分支与三 SHA（零新增列）：`repo-a@feat/xxx (feature=<feature_sha>, verified=<verified_code_sha>, deploy=<deploy_sha>)` |
+| `blocker` | Text | 区分**执行阻塞**（解除后移除）与**`[上线阻塞]`**（取得解除证据后移除）；写入遵循「仅移除已证实解决项，保留其余未闭项」，无未闭项时传 `null` |
 | `提测日期` | DateTime | **仅在** `test` 环境 `verify-rollout` + 必跑验证 PASS 后写入（`YYYY-MM-DD 00:00`） |
 | `上线日期` | DateTime | **仅在** 用户确认生产已上线后写入（`YYYY-MM-DD 00:00`） |
 
@@ -99,9 +99,9 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 
 | 子命令 | 契约要求 |
 |---|---|
-| `submit` | 白名单校验目标服务/任务；硬锁定目标分支为 `test`；负责合入 `test` 或校验 `feature_sha` 已是 `deploy_sha`（`test` 提交）祖先；硬拒绝任何 `prod` 请求 |
+| `submit` | 白名单校验目标服务/任务；硬锁定目标分支为 `test`；负责合入 `test` 或校验 `verified_code_sha` 已是 `deploy_sha`（`test` 提交）祖先；硬拒绝任何 `prod` 变更请求 |
 | `status` | 查询并返回当前部署/流水线状态（仅作过程观测，不作为发布完成凭证） |
-| `verify-rollout` | 校验 `feature_sha` 为 `deploy_sha` 祖先 **且** 实时查询测试环境运行镜像 == `deploy_sha`（未配 CI 适配器时也允许人工合入/部署后借此证据闭环，避免死锁） |
+| `verify-rollout` | **唯一部署验证判据**：`verified_code_sha` 为 `deploy_sha` 祖先 **且** 实时运行镜像通过可追溯构建记录对齐 `deploy_sha`（仅构建日期不足以证明版本身份） **且** 当前交付业务内容与 `verified_code_sha` 一致（允许人工合入/部署后借此证据闭环） |
 
 > **可选 L1 未映射用例缺口补齐**：在 `$gen-test-case` 生成 `matrix.md` 并完成首轮 L1 集成测试后、调用 `matrix_report_cmd` 门禁前，若 `matrix.md` 仍存在未映射到测试方法或证据的 L1 范围 `TC-*` 行，可追加一次定向补齐（补充/绑定对应 L1 自动化测试，或显式注明 `BLOCKED`/`SKIPPED` 客观原因），避免因漏映射导致 `UNKNOWN > 0`；**若补齐修改或新增了测试代码，必须重跑构测并 commit/push，同时刷新 `feature_sha` 后再执行 `deploy_test` / `verify-rollout`**。
 
@@ -125,9 +125,5 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
   --prompt-file "<orch_dir>/tail-prompt.md"
 ```
 
-- **输入与恢复前置**：显式传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md`（`baseline.md`/`pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索，不整卷复制到 `<orch_dir>`）、`STATE.md`、角色（编码接力或收尾交付）及人类新拍板；启动前核验 repo、branch、`impl_ref` 版本与 Git 祖先关系。若 `STATE.md` 已是 `DONE` 且匹配当前 `HEAD`、`impl_ref` 与空 worktree 则短路编码；从 `FUSE`/`BLOCKED` 恢复前先将人工拍板写入 `common.md` 并清空 `STATE.md` 过期 `阻塞/待拍板`。
-- **严格有序退出路由**（每次 `run_agy.sh` 返回后按 ①→④ 判定）：
-  1. 先查 wrapper `exit` / `failure_kind`，并跑 `worktree.sh list` 确认无残留存活写入者；
-  2. `failure_kind=network|timeout` 在核对 worktree/Git 干净后最多新窗重试 **2 次**；`quota` 或其他非瞬态 `exit != 0` 立即 `BLOCKED` 停机（**严禁**落入过期 `CONTINUE`；本次新鲜写入的 `FUSE`/`BLOCKED` 仍正常停机）；
-  3. 仅当 `STATE.md` 存在、`checkpoint: FINAL` 匹配当前 `relay_id` 且有进展（`HEAD` 或批次表推进；连续 ≥2 次零进展 `CONTINUE` → `BLOCKED`）时，才接受 `CONTINUE`（拉新窗）或 `DONE`（进入收尾交付）；
-  4. 收尾交付与编码 `DONE` 解耦：外层收尾窗口保持 `--skip-java-hook`（仅在 `review-loop` Fixer 改 Java 时用 `--hook-files` 局部启用 Hook，或在改码后显式跑门禁）。`adapters.review_loop_skill` 由主控按风险自适应调用（仅改动大/跨模块耦合高、存在未批审增量或用户显式要求时运行，且若运行则派发 `orchestrator` 时跳过 Step 5；常规已逐批独立 `/gpt` 验收全绿的变更直接跳过；若返回 `code_changed=true` 须重跑构测/门禁 + commit/push 刷新 `feature_sha`，返回 `FUSE`/`BLOCKED` 写 `blocker` 停机）。**未过 `matrix-report --require-pass` 严禁写 `TESTING`**；任何重跑 L2 须同步刷新 `targets` + `blocker`（禁半写）；`release-doc` 实证 `[上线阻塞]` 失败项须保留在 Base `blocker` 中直至上线前解除，不随 `TESTING` 清空。Wiki 子节点先查后建、复用匹配 SHA 证据，已满足的 `TESTING` 直接短路并保留原 `提测日期`。派发上线文档、测试用例生成、L1/L2 验证等需联网只读核查、读本地凭据、写飞书或落盘临时产物的 Codex 任务时，必须传 `--sandbox danger-full-access --skip-java-hook`（仅编写 Java 测试时保留 Hook，纯静态代码审查才用 `--sandbox read-only`）。
+- **调用契约**：传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md` 与人类新拍板（`orchestrator` 独占维护 `STATE.md` 检查点，`baseline.md`/`pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索）；多仓产物按 repo 隔离，交付级 `matrix.md` 统一分配稳定 `TC-<digits>` ID 防合并碰撞。
+- **退出路由与收尾规则**：权威定义见 [`../SKILL.md`](../SKILL.md) §2.2–§2.3，本文件不再重复描述。
