@@ -5,7 +5,8 @@ Encapsulates protocol pitfalls ONLY — contains zero workflow routing logic:
 - Resolves ${FLOW_CONFIG} -> ~/.config/agent-flow/feishu.json -> ~/.config/agent-req/feishu.json.
 - Always uses --as user and --json (never leaks .ndjson files into cwd).
 - Strips Markdown auto-link wrappers ([url](url)) on URL/impl_ref readback.
-- Wraps status SingleSelect as ["VALUE"] and enforces write-once 提测日期.
+  - Wraps status SingleSelect as ["VALUE"] and enforces write-once 提测日期.
+- Supports per-repo partial merge on `targets` (`--repo` + `--branch/--feature-sha/--verified-sha/--deploy-sha`) and repo-scoped `blocker` updates so multi-repo deliverables sharing one row never clobber sibling repos.
 - Preserves [上线阻塞] lines when clearing execution blockers.
 - Never passes --space-id to `lark-cli wiki +move`.
 - Retries transient Feishu error 1254291 once serially.
@@ -25,6 +26,7 @@ from typing import Any
 
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\((https?://[^)]+)\)")
 WIKI_TOKEN_RE = re.compile(r"/wiki/([A-Za-z0-9_-]+)")
+TARGET_LINE_RE = re.compile(r"^([A-Za-z0-9._/-]+)(?:@([^\s(]+))?(?:\s*\(([^)]*)\))?$")
 RELEASE_TAG = "[上线阻塞]"
 
 
@@ -182,6 +184,124 @@ def _split_blockers(raw: str | None) -> tuple[list[str], list[str]]:
     return exec_items, rel_items
 
 
+def _has_repo_tag(line: str, repo: str) -> bool:
+    tag = f"[{repo}]"
+    return line.startswith(tag) or f"{RELEASE_TAG}{tag}" in line or f"{RELEASE_TAG} {tag}" in line
+
+
+def _split_target_segments(raw: str) -> list[str]:
+    segments: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in raw:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif (ch == "\n" or (ch == ";" and depth == 0)):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _parse_targets(raw: str | None) -> list[dict[str, Any]]:
+    if not raw or not str(raw).strip():
+        return []
+    entries: list[dict[str, Any]] = []
+    for seg in _split_target_segments(str(raw)):
+        m = TARGET_LINE_RE.match(seg)
+        if not m:
+            entries.append({"raw": seg})
+            continue
+        repo, branch, kv_blob = m.group(1), m.group(2) or "-", m.group(3) or ""
+        kv: dict[str, str] = {}
+        extra: list[str] = []
+        if kv_blob.strip():
+            for part in kv_blob.split(","):
+                item = part.strip()
+                if not item:
+                    continue
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    kv[k.strip()] = v.strip() or "-"
+                else:
+                    extra.append(item)
+        entries.append({
+            "repo": repo,
+            "branch": branch,
+            "feature": kv.get("feature", "-"),
+            "verified": kv.get("verified", "-"),
+            "deploy": kv.get("deploy", "-"),
+            "extra_kv": {k: v for k, v in kv.items() if k not in ("feature", "verified", "deploy")},
+            "extra_raw": extra,
+        })
+    return entries
+
+
+def _upsert_target_entry(
+    entries: list[dict[str, Any]],
+    repo: str,
+    branch: str | None = None,
+    feature_sha: str | None = None,
+    verified_sha: str | None = None,
+    deploy_sha: str | None = None,
+) -> list[dict[str, Any]]:
+    def _clean(val: str | None, cur: str) -> str:
+        if val is None:
+            return cur
+        s = val.strip()
+        return s if s else "-"
+
+    for entry in entries:
+        if entry.get("repo") == repo:
+            entry["branch"] = _clean(branch, entry.get("branch", "-"))
+            entry["feature"] = _clean(feature_sha, entry.get("feature", "-"))
+            entry["verified"] = _clean(verified_sha, entry.get("verified", "-"))
+            entry["deploy"] = _clean(deploy_sha, entry.get("deploy", "-"))
+            return entries
+
+    entries.append({
+        "repo": repo,
+        "branch": _clean(branch, "-"),
+        "feature": _clean(feature_sha, "-"),
+        "verified": _clean(verified_sha, "-"),
+        "deploy": _clean(deploy_sha, "-"),
+        "extra_kv": {},
+        "extra_raw": [],
+    })
+    return entries
+
+
+def _format_targets(entries: list[dict[str, Any]]) -> str | None:
+    lines: list[str] = []
+    for entry in entries:
+        if "raw" in entry:
+            lines.append(entry["raw"])
+            continue
+        repo = entry["repo"]
+        branch = entry.get("branch", "-")
+        head = f"{repo}@{branch}" if branch and branch != "-" else repo
+        parts = [
+            f"feature={entry.get('feature', '-')}",
+            f"verified={entry.get('verified', '-')}",
+            f"deploy={entry.get('deploy', '-')}",
+        ]
+        for k, v in (entry.get("extra_kv") or {}).items():
+            parts.append(f"{k}={v}")
+        parts.extend(entry.get("extra_raw") or [])
+        lines.append(f"{head} ({', '.join(parts)})")
+    return "\n".join(lines) if lines else None
+
+
 def _normalize_date(val: str) -> str:
     s = val.strip()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
@@ -239,10 +359,20 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_patch(args: argparse.Namespace) -> int:
+    partial_target_used = any(
+        v is not None for v in (args.branch, args.feature_sha, args.verified_sha, args.deploy_sha)
+    )
+    if partial_target_used and not args.repo:
+        raise ValueError("--branch/--feature-sha/--verified-sha/--deploy-sha require --repo <repo>")
+    if partial_target_used and args.targets is not None:
+        raise ValueError("Cannot combine full --targets overwrite with partial --repo target flags")
+
     cfg = _load_config()
     rec = _get_record(cfg, args.deliverable_id)
     if rec is None:
         raise RuntimeError(f"Record not found: {args.deliverable_id}")
+
+    repo_scope = args.repo.strip() if args.repo and args.repo.strip() else None
 
     fields: dict[str, Any] = {}
     if args.status is not None:
@@ -251,6 +381,17 @@ def cmd_patch(args: argparse.Namespace) -> int:
         fields["impl_ref"] = _strip_md_link(args.impl_ref)
     if args.targets is not None:
         fields["targets"] = args.targets
+    elif partial_target_used and repo_scope:
+        entries = _parse_targets(rec.get("targets"))
+        _upsert_target_entry(
+            entries,
+            repo=repo_scope,
+            branch=args.branch,
+            feature_sha=args.feature_sha,
+            verified_sha=args.verified_sha,
+            deploy_sha=args.deploy_sha,
+        )
+        fields["targets"] = _format_targets(entries)
     if args.set_test_date is not None and not rec.get("提测日期"):
         fields["提测日期"] = _normalize_date(args.set_test_date)
     if args.set_release_date is not None:
@@ -265,15 +406,32 @@ def cmd_patch(args: argparse.Namespace) -> int:
     if blocker_touched:
         exec_items, rel_items = _split_blockers(rec.get("blocker"))
         if args.clear_exec_blocker:
-            exec_items = []
+            if repo_scope:
+                exec_items = [it for it in exec_items if not _has_repo_tag(it, repo_scope)]
+            else:
+                exec_items = []
         if args.blocker_exec is not None:
-            exec_items = [args.blocker_exec.strip()] if args.blocker_exec.strip() else []
+            msg = args.blocker_exec.strip()
+            if repo_scope:
+                exec_items = [it for it in exec_items if not _has_repo_tag(it, repo_scope)]
+                if msg:
+                    tagged_exec = msg if msg.startswith(f"[{repo_scope}]") else f"[{repo_scope}] {msg}"
+                    exec_items.append(tagged_exec)
+            else:
+                exec_items = [msg] if msg else []
         if args.clear_release_blocker:
-            rel_items = []
+            if repo_scope:
+                rel_items = [it for it in rel_items if not _has_repo_tag(it, repo_scope)]
+            else:
+                rel_items = []
         if args.add_release_blocker is not None:
             msg = args.add_release_blocker.strip()
             if msg:
-                tagged = msg if RELEASE_TAG in msg else f"{RELEASE_TAG} {msg}"
+                if repo_scope and f"[{repo_scope}]" not in msg:
+                    body = msg[len(RELEASE_TAG):].strip() if msg.startswith(RELEASE_TAG) else msg
+                    tagged = f"{RELEASE_TAG}[{repo_scope}] {body}"
+                else:
+                    tagged = msg if RELEASE_TAG in msg else f"{RELEASE_TAG} {msg}"
                 if tagged not in rel_items:
                     rel_items.append(tagged)
         merged = exec_items + rel_items
@@ -352,11 +510,16 @@ def main() -> int:
     p_patch.add_argument("deliverable_id")
     p_patch.add_argument("--status", default=None)
     p_patch.add_argument("--impl-ref", default=None)
-    p_patch.add_argument("--targets", default=None)
+    p_patch.add_argument("--targets", default=None, help="Overwrite full targets string (legacy/single-repo)")
+    p_patch.add_argument("--repo", default=None, help="Scope partial target merge and blocker updates to <repo>")
+    p_patch.add_argument("--branch", default=None, help="Partial target branch for --repo")
+    p_patch.add_argument("--feature-sha", default=None, help="Partial feature SHA for --repo ('' or '-' to reset)")
+    p_patch.add_argument("--verified-sha", default=None, help="Partial verified_code_sha for --repo")
+    p_patch.add_argument("--deploy-sha", default=None, help="Partial deploy_sha for --repo")
     p_patch.add_argument("--set-test-date", default=None, help="Write-once 提测日期 (YYYY-MM-DD)")
     p_patch.add_argument("--set-release-date", default=None, help="上线日期 (YYYY-MM-DD)")
-    p_patch.add_argument("--blocker-exec", default=None, help="Set execution blocker line")
-    p_patch.add_argument("--clear-exec-blocker", action="store_true", help="Clear execution blockers only (preserves [上线阻塞])")
+    p_patch.add_argument("--blocker-exec", default=None, help="Set execution blocker line (scoped to --repo when set)")
+    p_patch.add_argument("--clear-exec-blocker", action="store_true", help="Clear execution blockers (scoped to --repo when set; preserves [上线阻塞])")
     p_patch.add_argument("--add-release-blocker", default=None, help="Append persistent [上线阻塞] line")
     p_patch.add_argument("--clear-release-blocker", action="store_true", help="Clear [上线阻塞] lines once verified resolved")
     p_patch.set_defaults(func=cmd_patch)

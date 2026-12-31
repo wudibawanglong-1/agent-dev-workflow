@@ -24,7 +24,7 @@
     "monthly": "<view_id>"
   },
   "adapters": {
-    "test_dir_root": "/tmp/flow-test",
+    "test_dir_root": "~/.local/state/agent-flow/test",
     "review_loop_skill": "<optional final dual-review skill, e.g. review-loop>",
     "deploy_test_cmd": "<optional path to 3-action deploy-test CLI>",
     "preflight_cmd": "<optional 0-token test-env preflight command>",
@@ -49,20 +49,22 @@
 | `status` | SingleSelect | `DESIGN` \| `READY` \| `DELIVERING` \| `TESTING` \| `CLOSED` \| `CANCELLED`（写入传单元素数组如 `["READY"]`；历史遗留 `RELEASED` 视作已上线事实，禁自动降级） |
 | `workspace_url` | URL / Text | `活跃需求/<deliverable_id> <title>` Wiki 节点纯文本 URL（`https://...`，**严禁**写入 Markdown `[url](url)` 链接；注意飞书回读文本列时可能自动转为 `[https://...](https://...)`，解析时须剥离 Markdown 链接外壳） |
 | `impl_ref` | Text | 已确认封板的实施方案链接与修订号（如 `<url> @rev:<revision_id>`；同批涉及多卷 SSOT 时逐份列出并核对） |
-| `targets` | Text | 目标仓库/分支与三 SHA（零新增列）：`repo-a@feat/xxx (feature=<feature_sha>, verified=<verified_code_sha>, deploy=<deploy_sha>)` |
-| `blocker` | Text | 区分**执行阻塞**（解除后移除）与**`[上线阻塞]`**（取得解除证据后移除）；写入遵循「仅移除已证实解决项，保留其余未闭项」，无未闭项时传 `null` |
+| `targets` | Text | 目标仓库/分支与三 SHA（零新增列，多仓按行分隔并由 `flow_feishu.py patch --repo` 局部合并）：`repo-a@feat/xxx (feature=<feature_sha>, verified=<verified_code_sha>, deploy=<deploy_sha>)` |
+| `blocker` | Text | 区分**执行阻塞**（解除后移除）与**`[上线阻塞]`**（取得解除证据后移除）；多仓传 `--repo <repo>` 自动加 `[<repo>]` 作用域防互踩；无未闭项时传 `null` |
 | `提测日期` | DateTime | **仅在** `test` 环境 `verify-rollout` + 必跑验证 PASS 后写入（`YYYY-MM-DD 00:00`） |
 | `上线日期` | DateTime | **仅在** 用户确认生产已上线后写入（`YYYY-MM-DD 00:00`） |
 
 ## 3. 无状态辅助脚本（`flow_feishu.py` & `check_relay.py`）
 
-Base/Wiki 常规读写统一走 `~/.agents/skills/flow/scripts/flow_feishu.py`（自动读取配置、`--as user --json`、剥离 Markdown 自动链接外壳、包装单选数组、保持 `提测日期` 只写一次、保护 `[上线阻塞]`、`wiki +move` 不传 `--space-id` 并串行重试 `1254291`；不含流程判断）：
+Base/Wiki 常规读写统一走 `~/.agents/skills/flow/scripts/flow_feishu.py`（自动读取配置、`--as user --json`、剥离 Markdown 自动链接外壳、包装单选数组、按 `--repo` 局部合并 `targets` 与隔离 `blocker`、保持 `提测日期` 只写一次、保护 `[上线阻塞]`、`wiki +move` 不传 `--space-id` 并串行重试 `1254291`；不含流程判断）：
 
 ```bash
 FLOW_FEISHU=~/.agents/skills/flow/scripts/flow_feishu.py
 python3 "$FLOW_FEISHU" get <deliverable_id>
 python3 "$FLOW_FEISHU" init <deliverable_id> --req-id <req_id> --title "<title>"
-python3 "$FLOW_FEISHU" patch <deliverable_id> --status DELIVERING --clear-exec-blocker
+python3 "$FLOW_FEISHU" patch <deliverable_id> --status DELIVERING --repo <repo> --branch <branch> --feature-sha <sha> --clear-exec-blocker
+python3 "$FLOW_FEISHU" patch <deliverable_id> --repo <repo> --verified-sha <sha>
+python3 "$FLOW_FEISHU" patch <deliverable_id> --repo <repo> --deploy-sha <sha>
 python3 "$FLOW_FEISHU" find-child <workspace_url> "<title>" [--ensure]
 python3 "$FLOW_FEISHU" archive <deliverable_id> [--month YYYYMM]
 
@@ -91,23 +93,23 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 
 > **可选事件通知**：若本机已安装 `dev-flywheel`，`/flow deliver` 在达成提测里程碑（`TESTING`）、命中决策熔断或执行阻塞（`BLOCKED`）时，可调用 `dev-flywheel notify-event --title "<标题>" --status <ok|warn|error> --deliverable "<deliverable_id>" --body "<摘要>"` 发送本人私聊提醒。
 
-## 5. 串行多 AGY 自适应接力（Serial Multi-AGY Relay）调用参考
+## 5. 串行多 AGY 自适应接力与分棒收尾（Serial Multi-AGY Relay & Staged Tail）调用参考
 
-`/flow deliver` 外层串行拉起全新 `run_agy.sh --mode accept-edits` 窗口，自适应拆批与安全边界换窗由 `orchestrator` 决策，按 `(deliverable_id, repo)` 显式解析的 `<orch_dir>/STATE.md`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`）为唯一交接契约：
+`/flow deliver` 外层按阶段职责分棒拉起干净子会话，避免单子窗口长链路超时或上下文爆仓：编码期自适应拆批与安全边界换窗由 `orchestrator` 决策，按 `(deliverable_id, repo)` 解析 `<orch_dir>/STATE.md`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`）为唯一交接契约；收尾期拆分为独立幂等短棒，按外部证据（`feature_sha` / `verified_code_sha` / `deploy_sha` / `matrix-report`）自动短路已过阶段：
 
 ```bash
-# 编码接力窗口（编辑代码，保留 Java Hook）
+# 1) 编码接力棒 / Tail-A 整 diff 终审修复棒（会编改 Java 代码，保留或按 --hook-files 启用 Java Hook）
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --mode accept-edits \
   --cwd "<repo_root>" \
   --prompt-file "<orch_dir>/relay-prompt.md"
 
-# 收尾交付窗口（非直接编改 Java 时传 --skip-java-hook 防 Stop Hook 误触发）
+# 2) Tail-B 文档/用例生成 & Tail-C 测试环境部署/L2 验收棒（非编改 Java 代码，固定传 --skip-java-hook 防 Stop Hook 误触发）
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --mode accept-edits --skip-java-hook \
   --cwd "<repo_root>" \
-  --prompt-file "<orch_dir>/tail-prompt.md"
+  --prompt-file "<orch_dir>/tail-verify-prompt.md"
 ```
 
-- **调用契约**：传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md` 与人类新拍板（`orchestrator` 独占维护 `STATE.md` 检查点，`baseline.md`/`pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索）；多仓产物按 repo 隔离，交付级 `matrix.md` 统一分配稳定 `TC-<digits>` ID 防合并碰撞。
+- **调用契约**：编码接力传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md` 与人类新拍板（`orchestrator` 独占维护 `STATE.md` 检查点，`baseline.md`/`pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索）；`<test_dir_root>` 推荐置于本地非易失目录（如 `~/.local/state/agent-flow/test`，严禁污染 Git 工作区）以防重启丢失 `matrix.baseline.md`，多仓产物按 repo 隔离，交付级 `matrix.md` 统一分配稳定 `TC-<digits>` ID 防合并碰撞。
 - **退出路由与收尾规则**：权威定义见 [`../SKILL.md`](../SKILL.md) §2.2–§2.3，本文件不再重复描述。
