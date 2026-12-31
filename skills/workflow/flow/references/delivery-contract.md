@@ -54,39 +54,23 @@
 | `提测日期` | DateTime | **仅在** `test` 环境 `verify-rollout` + 必跑验证 PASS 后写入（`YYYY-MM-DD 00:00`） |
 | `上线日期` | DateTime | **仅在** 用户确认生产已上线后写入（`YYYY-MM-DD 00:00`） |
 
-## 3. `lark-cli` 最小操作约定
+## 3. 无状态辅助脚本（`flow_feishu.py` & `check_relay.py`）
 
-全部读写统一加 `--as user`，并校验 JSON 输出 `ok == true`（若命令返回异步或并发错误 `1254291`，先串行重试，不并发写同一张表）：
+Base/Wiki 常规读写统一走 `~/.agents/skills/flow/scripts/flow_feishu.py`（自动读取配置、`--as user --json`、剥离 Markdown 自动链接外壳、包装单选数组、保持 `提测日期` 只写一次、保护 `[上线阻塞]`、`wiki +move` 不传 `--space-id` 并串行重试 `1254291`；不含流程判断）：
 
 ```bash
-# 1) 按 deliverable_id 查台账（务必加 --json 输出到 stdout；切勿省略，否则默认 ndjson 会在当前目录落盘文件污染 Git 工作区）
-lark-cli base +record-list \
-  --base-token "$BASE_TOKEN" --table-id "$TABLE_ID" \
-  --filter-json '{"logic":"and","conditions":[["deliverable_id","==","<deliverable_id>"]]}' \
-  --json --as user
+FLOW_FEISHU=~/.agents/skills/flow/scripts/flow_feishu.py
+python3 "$FLOW_FEISHU" get <deliverable_id>
+python3 "$FLOW_FEISHU" init <deliverable_id> --req-id <req_id> --title "<title>"
+python3 "$FLOW_FEISHU" patch <deliverable_id> --status DELIVERING --clear-exec-blocker
+python3 "$FLOW_FEISHU" find-child <workspace_url> "<title>" [--ensure]
+python3 "$FLOW_FEISHU" archive <deliverable_id> [--month YYYYMM]
 
-# 2) 新增 / 更新台账行（SingleSelect 用 ["VALUE"]，清空单元格用 null；workspace_url 必须写纯文本 https://... URL，严禁 Markdown [url](url)）
-lark-cli base +record-batch-create \
-  --base-token "$BASE_TOKEN" --table-id "$TABLE_ID" \
-  --json '{"create_records":[{"deliverable_id":"<id>","req_id":"<req_id>","title":"<title>","status":["DESIGN"],"workspace_url":"https://<your-tenant>.feishu.cn/wiki/<node_token>"}]}' \
-  --as user
-
-lark-cli base +record-batch-update \
-  --base-token "$BASE_TOKEN" --table-id "$TABLE_ID" \
-  --json '{"update_records":{"<record_id>":{"status":["DELIVERING"],"blocker":null}}}' \
-  --as user
-
-# 3) 列出 / 创建 / 移动 Wiki 节点
-lark-cli wiki +node-list --space-id "$SPACE_ID" --parent-node-token "$ACTIVE_FOLDER_TOKEN" --as user
-lark-cli wiki +node-create --parent-node-token "$ACTIVE_FOLDER_TOKEN" --title "<deliverable_id> <title>" --as user
-# 注意：wiki +move 不支持 --space-id，切勿传入 --space-id，仅传 --node-token 与 --target-parent-token
-lark-cli wiki +move --node-token "<deliverable_node_token>" --target-parent-token "<yyyymm_node_token>" --as user --format json
-
-# 4) 读取实施方案最新内容与 revision_id（默认 --revision-id -1）
+# 读取实施方案最新内容与 revision_id（默认 --revision-id -1）
 lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 ```
 
-> **回读解析防坑（`workspace_url` / `impl_ref`）**：飞书多维表格在回读文本列时会自动将纯 URL 渲染为 Markdown 链接 `[https://...](https://...)`。解析从 Base 读回的 `workspace_url` 或 `impl_ref` 时，须先剥离 Markdown `[text](url)` 包装提取真实裸 URL，再传给 `lark-cli` 或下游技能。
+接力窗口退出对账统一走只读脚本 `~/.agents/skills/flow/scripts/check_relay.py --meta <meta.json> --state <orch_dir>/STATE.md --relay-id <relay_id> [--repo <repo> --prev-head <sha>]`（输出客观布尔状态，防非 0 退出后误信旧 `CONTINUE`）。
 
 ## 4. 轻量化下游交接契约与 `deploy_test` 插槽
 
