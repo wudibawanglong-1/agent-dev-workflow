@@ -5,8 +5,9 @@ Encapsulates protocol pitfalls ONLY — contains zero workflow routing logic:
 - Resolves ${FLOW_CONFIG} -> ~/.config/agent-flow/feishu.json -> ~/.config/agent-req/feishu.json.
 - Always uses --as user and --json (never leaks .ndjson files into cwd).
 - Strips Markdown auto-link wrappers ([url](url)) on URL/impl_ref readback.
-  - Wraps status SingleSelect as ["VALUE"] and enforces write-once 提测日期.
-- Supports per-repo partial merge on `targets` (`--repo` + `--branch/--feature-sha/--verified-sha/--deploy-sha`) and repo-scoped `blocker` updates so multi-repo deliverables sharing one row never clobber sibling repos.
+- Wraps status SingleSelect as ["VALUE"] and enforces write-once 提测日期.
+- Supports per-repo partial merge on `targets` (`--repo` + `--branch/--feature-sha/--verified-sha/--deploy-sha`) and strict prefix-scoped `blocker` updates (auto-cleaning legacy unscoped execution blockers on single-repo rows).
+- Provides 0-Token multi-deliverable reconciliation (`status [--check-rev] [--json]`) comparing Base ledger 3-SHAs against local Git branches and optional Feishu doc `revision_id`.
 - Preserves [上线阻塞] lines when clearing execution blockers.
 - Never passes --space-id to `lark-cli wiki +move`.
 - Retries transient Feishu error 1254291 once serially.
@@ -27,7 +28,11 @@ from typing import Any
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\((https?://[^)]+)\)")
 WIKI_TOKEN_RE = re.compile(r"/wiki/([A-Za-z0-9_-]+)")
 TARGET_LINE_RE = re.compile(r"^([A-Za-z0-9._/-]+)(?:@([^\s(]+))?(?:\s*\(([^)]*)\))?$")
+REPO_TAG_HEAD_RE = re.compile(r"^\[([A-Za-z0-9._/-]+)\](?:\s+|$)")
+IMPL_REV_RE = re.compile(r"(https?://[^\s,;]+)\s*@rev:([A-Za-z0-9_-]+)")
 RELEASE_TAG = "[上线阻塞]"
+EXEC_TYPE_PREFIXES = ("[BLOCKED]", "[FUSE]", "[决策熔断", "[执行阻塞")
+TERMINAL_STATUSES = frozenset({"CLOSED", "CANCELLED", "RELEASED"})
 
 
 def _load_config() -> dict[str, Any]:
@@ -186,7 +191,19 @@ def _split_blockers(raw: str | None) -> tuple[list[str], list[str]]:
 
 def _has_repo_tag(line: str, repo: str) -> bool:
     tag = f"[{repo}]"
-    return line.startswith(tag) or f"{RELEASE_TAG}{tag}" in line or f"{RELEASE_TAG} {tag}" in line
+    return (
+        line.startswith(tag)
+        or line.startswith(f"{RELEASE_TAG}{tag}")
+        or line.startswith(f"{RELEASE_TAG} {tag}")
+    )
+
+
+def _extract_exec_repo_tag(line: str) -> str | None:
+    for pfx in EXEC_TYPE_PREFIXES:
+        if line.startswith(pfx):
+            return None
+    m = REPO_TAG_HEAD_RE.match(line)
+    return m.group(1) if m else None
 
 
 def _split_target_segments(raw: str) -> list[str]:
@@ -374,6 +391,8 @@ def cmd_patch(args: argparse.Namespace) -> int:
 
     repo_scope = args.repo.strip() if args.repo and args.repo.strip() else None
 
+    target_entries = _parse_targets(rec.get("targets"))
+
     fields: dict[str, Any] = {}
     if args.status is not None:
         fields["status"] = [args.status]
@@ -381,17 +400,17 @@ def cmd_patch(args: argparse.Namespace) -> int:
         fields["impl_ref"] = _strip_md_link(args.impl_ref)
     if args.targets is not None:
         fields["targets"] = args.targets
+        target_entries = _parse_targets(args.targets)
     elif partial_target_used and repo_scope:
-        entries = _parse_targets(rec.get("targets"))
         _upsert_target_entry(
-            entries,
+            target_entries,
             repo=repo_scope,
             branch=args.branch,
             feature_sha=args.feature_sha,
             verified_sha=args.verified_sha,
             deploy_sha=args.deploy_sha,
         )
-        fields["targets"] = _format_targets(entries)
+        fields["targets"] = _format_targets(target_entries)
     if args.set_test_date is not None and not rec.get("提测日期"):
         fields["提测日期"] = _normalize_date(args.set_test_date)
     if args.set_release_date is not None:
@@ -405,15 +424,23 @@ def cmd_patch(args: argparse.Namespace) -> int:
     ])
     if blocker_touched:
         exec_items, rel_items = _split_blockers(rec.get("blocker"))
+        known_repos = {e["repo"] for e in target_entries if "repo" in e}
+        known_repos |= {t for t in (_extract_exec_repo_tag(it) for it in exec_items) if t}
+        single_repo_row = bool(repo_scope) and (not known_repos or known_repos == {repo_scope})
+
+        def _drop_scoped_exec(line: str) -> bool:
+            if not repo_scope:
+                return True
+            if _has_repo_tag(line, repo_scope):
+                return True
+            return single_repo_row and (_extract_exec_repo_tag(line) is None)
+
         if args.clear_exec_blocker:
-            if repo_scope:
-                exec_items = [it for it in exec_items if not _has_repo_tag(it, repo_scope)]
-            else:
-                exec_items = []
+            exec_items = [it for it in exec_items if not _drop_scoped_exec(it)]
         if args.blocker_exec is not None:
             msg = args.blocker_exec.strip()
             if repo_scope:
-                exec_items = [it for it in exec_items if not _has_repo_tag(it, repo_scope)]
+                exec_items = [it for it in exec_items if not _drop_scoped_exec(it)]
                 if msg:
                     tagged_exec = msg if msg.startswith(f"[{repo_scope}]") else f"[{repo_scope}] {msg}"
                     exec_items.append(tagged_exec)
@@ -492,6 +519,180 @@ def cmd_archive(args: argparse.Namespace) -> int:
     return 0
 
 
+def _list_all_records(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        res = _run_lark([
+            "base", "+record-list",
+            "--base-token", cfg["base_token"],
+            "--table-id", cfg["table_id"],
+            "--limit", "200",
+            "--offset", str(offset),
+            "--json",
+        ])
+        data = res.get("data") or {}
+        rows = data.get("data") or []
+        for idx in range(len(rows)):
+            records.append(_row_to_dict(data, idx))
+        if not data.get("has_more"):
+            break
+        next_off = data.get("next_offset")
+        if next_off is None or int(next_off) <= offset:
+            break
+        offset = int(next_off)
+    return records
+
+
+def _sha_matches(a: str, b: str) -> bool:
+    if not a or not b or a == "-" or b == "-":
+        return False
+    a_l, b_l = a.lower(), b.lower()
+    return a_l.startswith(b_l) or b_l.startswith(a_l)
+
+
+def _git_out(repo_dir: Path, git_args: list[str]) -> tuple[int, str]:
+    proc = subprocess.run(["git", "-C", str(repo_dir), *git_args], capture_output=True, text=True)
+    return proc.returncode, proc.stdout.strip()
+
+
+def _resolve_local_repo(repo_name: str, search_roots: list[Path]) -> Path | None:
+    candidates_names = (repo_name, f"{repo_name}-gerrit")
+    for root in search_roots:
+        if not root.exists():
+            continue
+        if (root / ".git").exists() and root.name in candidates_names:
+            return root
+        for cname in candidates_names:
+            sub = root / cname
+            if (sub / ".git").exists():
+                return sub
+    return None
+
+
+def _fetch_latest_doc_rev(doc_url: str) -> str | None:
+    try:
+        res = _run_lark(["docs", "+fetch", "--doc", doc_url, "--scope", "outline", "--max-depth", "1"])
+    except Exception:
+        return None
+    data = res.get("data") or {}
+    rev = data.get("revision_id")
+    if rev is None and isinstance(data.get("document"), dict):
+        rev = data["document"].get("revision_id")
+    return str(rev) if rev is not None else None
+
+
+def _reconcile_record(
+    rec: dict[str, Any],
+    search_roots: list[Path],
+    check_rev: bool = False,
+) -> dict[str, Any]:
+    did = str(rec.get("deliverable_id") or "")
+    status = str(rec.get("status") or "UNKNOWN")
+    title = str(rec.get("title") or "")
+    signals: list[str] = []
+
+    exec_b, rel_b = _split_blockers(rec.get("blocker"))
+    if exec_b:
+        signals.append(f"EXEC_BLOCKED({len(exec_b)})")
+    if rel_b:
+        signals.append(f"RELEASE_BLOCKER({len(rel_b)})")
+
+    entries = [e for e in _parse_targets(rec.get("targets")) if "repo" in e]
+    if status in ("DELIVERING", "TESTING") and not entries:
+        signals.append("NO_TARGETS")
+
+    repo_details: list[dict[str, Any]] = []
+    for entry in entries:
+        repo = entry["repo"]
+        branch = entry.get("branch", "-")
+        f_sha = entry.get("feature", "-")
+        v_sha = entry.get("verified", "-")
+        d_sha = entry.get("deploy", "-")
+        local_head: str | None = None
+
+        if status == "TESTING":
+            if v_sha == "-" or (f_sha != "-" and not _sha_matches(f_sha, v_sha)):
+                signals.append(f"{repo}:UNVERIFIED_SHA(feature={f_sha},verified={v_sha})")
+            if d_sha == "-":
+                signals.append(f"{repo}:MISSING_DEPLOY_SHA")
+
+        local_dir = _resolve_local_repo(repo, search_roots)
+        if local_dir and branch and branch != "-":
+            for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+                rc, out = _git_out(local_dir, ["rev-parse", ref])
+                if rc == 0 and out:
+                    local_head = out
+                    break
+            if local_head and f_sha != "-" and not _sha_matches(f_sha, local_head):
+                rc_anc, _ = _git_out(local_dir, ["merge-base", "--is-ancestor", f_sha, local_head])
+                if rc_anc == 0:
+                    signals.append(f"{repo}:LOCAL_AHEAD({f_sha}->{local_head[:7]})")
+                else:
+                    signals.append(f"{repo}:HEAD_DRIFT(ledger={f_sha},local={local_head[:7]})")
+
+        repo_details.append({
+            "repo": repo,
+            "branch": branch,
+            "feature": f_sha,
+            "verified": v_sha,
+            "deploy": d_sha,
+            "local_head": local_head[:7] if local_head else None,
+        })
+
+    if check_rev and rec.get("impl_ref"):
+        for m in IMPL_REV_RE.finditer(str(rec["impl_ref"])):
+            doc_url, locked_rev = m.group(1), m.group(2)
+            latest_rev = _fetch_latest_doc_rev(doc_url)
+            if latest_rev and latest_rev != locked_rev:
+                signals.append(f"IMPL_REV_DRIFT({locked_rev}->{latest_rev})")
+
+    non_release_signals = [s for s in signals if not s.startswith("RELEASE_BLOCKER(")]
+    if exec_b:
+        health = "BLOCKED"
+    elif non_release_signals:
+        health = "DRIFT"
+    else:
+        health = "OK"
+
+    return {
+        "deliverable_id": did,
+        "status": status,
+        "title": title,
+        "health": health,
+        "signals": signals,
+        "targets": repo_details,
+        "提测日期": rec.get("提测日期"),
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = _load_config()
+    all_recs = _list_all_records(cfg)
+    selected = (
+        all_recs
+        if args.all
+        else [r for r in all_recs if str(r.get("status") or "") not in TERMINAL_STATUSES]
+    )
+    roots: list[Path] = []
+    if args.repo_root:
+        roots.append(Path(args.repo_root).expanduser().resolve())
+    roots.extend([Path.cwd().resolve(), (Path.home() / "IdeaProjects").resolve()])
+
+    items = [_reconcile_record(r, roots, check_rev=args.check_rev) for r in selected]
+    if args.as_json:
+        print(json.dumps({"ok": True, "count": len(items), "items": items}, ensure_ascii=False, indent=2))
+        return 0
+
+    if not items:
+        print("No active deliverables in Base ledger.")
+        return 0
+    for it in items:
+        sig_str = ", ".join(it["signals"]) if it["signals"] else "aligned"
+        print(f"[{it['health']:7s}] {it['deliverable_id']} ({it['status']}) {it['title']} -> {sig_str}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Stateless Feishu Base/Wiki helper for /flow")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -534,6 +735,13 @@ def main() -> int:
     p_arch.add_argument("deliverable_id")
     p_arch.add_argument("--month", default=None)
     p_arch.set_defaults(func=cmd_archive)
+
+    p_stat = sub.add_parser("status", help="0-Token read-only reconciliation across active deliverables")
+    p_stat.add_argument("--all", action="store_true", help="Include CLOSED/CANCELLED/RELEASED rows")
+    p_stat.add_argument("--repo-root", default=None, help="Local workspace root to probe Git branches")
+    p_stat.add_argument("--check-rev", action="store_true", help="Also probe Feishu doc revision_id drift")
+    p_stat.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+    p_stat.set_defaults(func=cmd_status)
 
     args = parser.parse_args()
     try:

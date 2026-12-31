@@ -1,7 +1,7 @@
 ---
 name: flow
 description: 需求全生命周期极薄元控门面（轻 harness、重模型）：围绕飞书多维表格粗粒度台账与个人知识库目录，以 `/flow new`、`/flow deliver`、`/flow close` 三个幂等命令串联设计（`prd-to-design`）、编码交付（`orchestrator`）、用例/上线文档、L1/L2 验收、测试环境部署插槽与上线归档；仅 `/flow` 写台账，下游技能保持 100% 独立无耦合。
-argument-hint: "new <PRD链接或主题> [deliverable_id] | deliver <deliverable_id> | close <deliverable_id>"
+argument-hint: "new <PRD链接或主题> [deliverable_id] | deliver <deliverable_id> | close <deliverable_id> | status"
 metadata:
   author: zsy
   version: '2.0.0'
@@ -24,10 +24,10 @@ metadata:
 
 设计窗口入口：初始化或复用需求目录与台账行，原地衔接 `prd-to-design`。
 
-1. **读取配置与幂等定位**：读取 `${FLOW_CONFIG:-~/.config/agent-flow/feishu.json}`（若未设置且不存在，则回退读取 `~/.config/agent-req/feishu.json`）。未传 `deliverable_id` 时从 PRD/主题生成简短稳定 ID（如 `<req_id>` 或 `<req_id>-part-a`）。先在 Base 按 `deliverable_id` 查询并在 `active_folder_node_token`（`活跃需求`）下列子节点匹配：**若已存在且已离开 `DESIGN`（如 `DELIVERING`/`TESTING`/`CLOSED`），仅返回当前真实阶段与下一动作，严禁回退状态或覆盖 `blocker`**；仅明确要求重新设计时才重开。
-2. **初始化节点与台账**：不存在时调用 `flow_feishu.py init <deliverable_id> --req-id <req_id> --title "<title>"`（幂等在 `活跃需求` 下创建 Wiki 目录节点并写入 `DESIGN` 台账行）。
-3. **原地交接设计**：直接在当前交互窗口进入 `prd-to-design`（**零嵌套、不开额外套壳层**），全程由 `prd-to-design` 自行维护其只读摸底、澄清、双审与封板流程。
-4. **封板落账与可选自动开交付窗**：用户确认设计封板后，核验 `技术实施方案`（及可选 `技术评审稿`）位于 `workspace_url` 下，读取实施方案当前 `revision_id`，调用 `flow_feishu.py patch <deliverable_id> --impl-ref "<impl_url> @rev:<revision_id>" --status READY --clear-exec-blocker`，并输出一行交接指令：
+1. **读取配置与幂等定位**：读 `${FLOW_CONFIG:-~/.config/agent-flow/feishu.json}`（不存在回退 `~/.config/agent-req/feishu.json`）。未传 `deliverable_id` 时从 PRD/主题生成简短稳定 ID（如 `<req_id>` 或 `<req_id>-part-a`）。先在 Base 按 `deliverable_id` 查询并在 `active_folder_node_token`（`活跃需求`）下匹配子节点：**若已存在且已离开 `DESIGN`（如 `DELIVERING`/`TESTING`/`CLOSED`），仅返回当前真实阶段与下一动作，严禁回退状态或覆盖 `blocker`**；仅明确要求重设计时重开。
+2. **初始化节点与台账**：不存在时调 `flow_feishu.py init <deliverable_id> --req-id <req_id> --title "<title>"`（幂等在 `活跃需求` 下建 Wiki 目录节点并写 `DESIGN` 台账行）。
+3. **原地交接设计**：直接在当前窗口进入 `prd-to-design`（**零嵌套、不开额外套壳层**），由其自行维护只读摸底、澄清、双审与封板流程。
+4. **封板落账与可选自动开交付窗**：用户确认设计封板后，核验 `技术实施方案`（及可选 `技术评审稿`）位于 `workspace_url` 下，读取当前 `revision_id`，调 `flow_feishu.py patch <deliverable_id> --impl-ref "<impl_url> @rev:<revision_id>" --status READY --clear-exec-blocker`，并输出交接指令：
    ```text
    /flow deliver <deliverable_id>
    ```
@@ -42,7 +42,9 @@ metadata:
 ### 2.1 启动对账与版本安全门禁
 
 1. 读取配置与 Base 行（校验行存在、`impl_ref` 非空；若状态已是 `CLOSED`/`CANCELLED` 或已上线历史态 `RELEASED` 则停止确认，禁回退 `DELIVERING`）。
-2. **外部真相对账**：按 `(deliverable_id, repo)` 解析 `<orch_dir>`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`），`<test_dir_root>` 默认置本地非易失目录（如 `~/.local/state/agent-flow/test`）且多仓按 repo 隔离。核对仓库、分支、Git 祖先关系、worktree/`HEAD`/远端 push、**最新有效**测试产物（同范围有更新的失败结果时旧 `PASS` 失效）及 `preflight_cmd`；编码 `DONE` 与收尾分棒各自对账，仅当最新有效证据与 `verified_code_sha`/部署均匹配时 `TESTING` 才短路并**保留原 `提测日期`**。
+2. **外部真相对账与 `TESTING` 增量热修快车道**：按 `(deliverable_id, repo)` 解析 `<orch_dir>`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`），多仓测试产物按 repo 隔离；批量并发体检可直接跑 0-Token `flow_feishu.py status [--check-rev]`。核对仓库、分支、Git 祖先关系、worktree/`HEAD`/远端 push、**最新有效**测试产物（同范围有更新失败时旧 `PASS` 失效）及 `preflight_cmd`：
+   - 若台账已是 `TESTING` 且最新有效证据、`verified_code_sha` 与部署镜像全部对齐当前 `HEAD` → 直接短路并**保留原 `提测日期`**；
+   - **提测打回热修快车道（Delta Re-verify）**：若台账已是 `TESTING`（存在历史 `verified_code_sha`）且当前 `HEAD` 是原 `verified_code_sha` 的新后代（`fix:` 热修增量）→ 免重跑完整 `orchestrator` 拆批，直接对 `verified_code_sha..HEAD` 做增量门禁核查（跨模块/高风险调 `review-loop --base <verified_code_sha> --committed-only`）并写 `patch --repo <repo> --feature-sha <head> --verified-sha "" --deploy-sha ""` → 按增量影响面跑受影响 L1（新增回归点追加 `TC-*` 并同步刷新飞书用例与非易失 `matrix.baseline.md`）写 `--verified-sha <head>` → 跑棒 C（`deploy_test` + 受影响 L2 + `matrix-report --require-pass`）后落回 `TESTING`（保留首次 `提测日期`）。
 3. **实施稿修订安全门禁（防静默按未审版本编码）**：通过 `lark-cli docs +fetch` 拉取最新 `技术实施方案` 并比对 `revision_id` 与 Base `impl_ref`（多卷实施稿逐份核对）：
    - 修订号一致 → 直接继续；
    - 存在更新的 `revision_id` → 做语义 diff：仅措辞/排版微调则静默更新 `impl_ref` 后继续；若涉及外部契约、DB/索引、业务不变量或分期边界变更，立即停机交用户确认后再更新 `impl_ref`。
@@ -53,19 +55,19 @@ metadata:
 适配器优先取 `feishu.json` `adapters`，缺省回退本地快捷路由。`/flow deliver` 充当极薄外层控制器，自适应拆批与安全边界换窗交由 `orchestrator` 决策（清晰任务自然单窗跑完；仅在 `orchestrator` 安全边界换窗时串行拉起新 `run_agy.sh --mode accept-edits`，见 `references/delivery-contract.md`）：
 
 1. **分支与基线就绪**：确保干净特性分支/worktree 就绪，核验仓库、分支、`impl_ref` 与 Git 祖先关系，用 `flow_feishu.py patch <deliverable_id> --repo <repo> --branch <branch> --feature-sha <sha>` 按仓局部合并 `targets`（区分 `feature`/`verified`/`deploy` 三 SHA，免手拼整列互踩）。**不把 `baseline.md` 全卷复制进 `<orch_dir>`**（仅冻结 `impl.md`；`baseline.md` 与 `pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索，缺失时按需重核不重跑设计）。
-2. **编码接力循环（`orchestrator` 自适应换窗）**：显式传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md`（**阻塞编码的未决项 == 0** 且范围清晰时免 Plan 确认）及恢复理由/人类拍板（**由 `orchestrator` 独占更新 `STATE.md`**，外层不直接覆写其检查点）。**`/flow` 托管时，通知 `orchestrator` 保留全量构测、把整 diff 终审决策权统一留给收尾交付**。恢复时区分 `STATE.md` 记录的编码完成 SHA 与当前 `feature_sha`：相等则短路跳过编码；前者是后者祖先时核对增量是否属已确认收尾变更，不盲目重跑编码。每次 `run_agy.sh` 返回后**严格按序路由**：
-   - ① 先跑 `python3 ~/.agents/skills/flow/scripts/check_relay.py --meta <meta.json> --state <orch_dir>/STATE.md --relay-id <relay_id> --repo <repo> --prev-head <prev_head>` 核对客观布尔事实（`wrapper_ok`、`stale_continue`、`safe_to_trust_state`、`head_advanced`、`dirty_files_count`），并确认无存活旧写入者（`worktree.sh list` 仅枚举 worktree，不能单独证明退出；无法确认时停机）；
-   - ② 瞬态失败在确认可安全重放且现场干净后做有限重试；配额耗尽或其他非瞬态 `exit != 0` 立即 `BLOCKED` 停机（**严禁**落入过期 `CONTINUE`；新写入的 `FUSE`/`BLOCKED` 仍正常停机）；
-   - ③ 仅当 `STATE.md` 存在、`checkpoint: FINAL` 匹配当前 `relay_id` 且有可解释的实质进展时才接受 `CONTINUE`（拉新窗）或 `DONE`（进收尾交付）；无新增信息且重复相同动作即停机 `BLOCKED`；
+2. **编码接力循环（`orchestrator` 自适应换窗）**：显式传 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md`（**阻塞编码未决项 == 0** 且范围清晰时免 Plan 确认）及恢复理由/拍板（**由 `orchestrator` 独占更新 `STATE.md`**，外层不直写检查点）。**`/flow` 托管时，通知 `orchestrator` 保留全量构测、整 diff 终审决策权留给收尾交付**。恢复时区分 `STATE.md` 编码完成 SHA 与 `feature_sha`：相等则短路跳过编码；前者是后者祖先时核对增量是否属已确认收尾变更，禁盲目重跑编码。每次 `run_agy.sh` 返回后**严格按序路由**：
+   - ① 先跑 `python3 ~/.agents/skills/flow/scripts/check_relay.py --meta <meta.json> --state <orch_dir>/STATE.md --relay-id <relay_id> --repo <repo> --prev-head <prev_head>` 核对布尔事实（`wrapper_ok`、`stale_continue`、`safe_to_trust_state`、`head_advanced`、`dirty_files_count`），并确认无存活旧写入者（`worktree.sh list` 不能单独证明退出；无法确认时停机）；
+   - ② 瞬态失败在可安全重放且现场干净后做有限重试；配额耗尽或其他非瞬态 `exit != 0` 立即 `BLOCKED` 停机（**严禁**落入过期 `CONTINUE`；新写 `FUSE`/`BLOCKED` 正常停机）；
+   - ③ 仅当 `STATE.md` 存在、`checkpoint: FINAL` 匹配当前 `relay_id` 且有实质进展时才接受 `CONTINUE`（拉新窗）或 `DONE`（进收尾）；无新增信息且重复动作即 `BLOCKED`；
    - ④ 命中 `FUSE | BLOCKED` 调 `patch <deliverable_id> [--repo <repo>] --blocker-exec "..."`（可选 `dev-flywheel notify-event`）停机交用户。
 3. **分棒收尾交付（Staged Delivery Tail，独立于编码 `DONE`，外层按棒调度防单窗过载，每棒按外部证据幂等短路）**：
    - **棒 A｜整 diff 终审门禁（按需独立编码棒，单点归属 `/flow`）**：
-     - 改动大/跨模块耦合高、含未批审增量、高风险变更未终审或用户显式要求 → 独立拉起 `run_agy.sh --mode accept-edits` 调 `adapters.review_loop_skill`（**显式传交付基准 `start_sha`** 与 `--committed-only` 防先合 `master` 空 diff 假 `PASS`；范围变化换新 `--out-dir`）。命中 `FUSE`/`BLOCKED` 停机落账；若 `PASS` 且 `code_changed == true`，**重跑构测与质量门禁 + commit/push + `patch --repo <repo> --feature-sha <sha>`** 后退出回收上下文；
+     - 改动大/跨模块耦合高、含未批审增量、高风险变更未终审或用户显式要求 → 独立拉起 `run_agy.sh --mode accept-edits` 调 `adapters.review_loop_skill`（**显式传交付基准 `start_sha`** 与 `--committed-only` 防先合 `master` 空 diff 假 `PASS`；范围变化换新 `--out-dir`）。命中 `FUSE`/`BLOCKED` 停机落账；若 `PASS` 且 `code_changed == true`，**重跑构测与质量门禁 + commit/push + `patch --repo <repo> --feature-sha <sha> --verified-sha "" --deploy-sha ""`** 后退出回收上下文；
      - 已逐批独立验收且跨批语义全覆盖（或仅改 `src/test/**`）→ 仅核验质量门禁与已 push `feature_sha`。
    - **棒 B｜文档/用例并发 + L1 本地集成验证**：
-     - 先调 `flow_feishu.py find-child <workspace_url> "<title>"` 查子节点（存在则复用；若本地 `matrix.md`/`matrix.baseline.md` 因清 `/tmp` 缺失但飞书用例文档已存在，先 `docs +fetch` 回拉还原，禁盲目重生成），并发派发 `adapters.release_doc_skill` 与 `adapters.qa_cases_skill`（默认 `gen-test-case`，固定 `--skip-java-hook`，按联网/凭据配置沙箱；首次校验通过固化 `matrix.baseline.md` 防偷降级；`release-doc` 实证阻塞上线项时置顶汇报并以 `--add-release-blocker` 落账）；
-     - 基于 `context-pack.md`（若配 `adapters.context_pack_cmd` 先生成）与 `matrix.md` 在干净工作区/隔离 worktree 跑 `adapters.l1_skill`；若缺口补齐改了测试代码，**重跑检查 + commit/push 刷 `--feature-sha` 并重跑 0-Token `context-pack`**；通过后写 `patch --repo <repo> --verified-sha <sha>`。
-   - **棒 C｜测试环境部署与 L2 黑盒终验（纯验证棒，固定 `--skip-java-hook`）**：遵循 [`references/delivery-contract.md`](references/delivery-contract.md) §4 部署判据完成 `deploy_test` / `verify-rollout`（写 `patch --repo <repo> --deploy-sha <sha>`）→ 跑 0-Token `adapters.preflight_cmd` → 跑 `adapters.l2_skill`；仅当部署核验与最新 `adapters.matrix_report_cmd --require-pass`（`UNKNOWN == 0`；存在 `matrix.baseline.md` 透传 `--baseline-matrix`）全过时认定 `PASS`。
+     - 先调 `flow_feishu.py find-child <workspace_url> "<title>"` 查子节点（存在则复用；若本地 `matrix.md` 因清 `/tmp` 缺失但飞书用例文档已存在，先 `docs +fetch` 回拉还原 `matrix.md`），并发派发 `adapters.release_doc_skill` 与 `adapters.qa_cases_skill`（默认 `gen-test-case`，固定 `--skip-java-hook`，按联网/凭据配置沙箱；首次校验通过将防偷降级基线固化至非易失 `~/.local/state/agent-flow/baselines/<deliverable_id>/matrix.baseline.md`；`release-doc` 实证阻塞上线项时置顶汇报并以 `--add-release-blocker` 落账）；
+     - 基于 `context-pack.md`（若配 `adapters.context_pack_cmd` 先生成）与 `matrix.md` 在干净工作区/隔离 worktree 跑 `adapters.l1_skill`；若缺口补齐改了测试代码，**重跑检查 + commit/push 刷 `--feature-sha <sha> --verified-sha "" --deploy-sha ""` 并重跑 0-Token `context-pack`**；通过后写 `patch --repo <repo> --verified-sha <sha>`。
+   - **棒 C｜测试环境部署与 L2 黑盒终验（纯验证棒，固定 `--skip-java-hook`）**：遵循 [`references/delivery-contract.md`](references/delivery-contract.md) §4 部署判据完成 `deploy_test` / `verify-rollout`（写 `patch --repo <repo> --deploy-sha <sha>`）→ 跑 0-Token `adapters.preflight_cmd` → 跑 `adapters.l2_skill`；仅当部署核验与最新 `adapters.matrix_report_cmd --require-pass`（`UNKNOWN == 0`；存在非易失 `matrix.baseline.md` 时透传 `--baseline-matrix`）全过时认定 `PASS`。
 4. **提测落账**：**仅在**测试环境部署核验且最新 `matrix-report --require-pass` 全部 PASS 后，调用 `flow_feishu.py patch <deliverable_id> --status TESTING [--repo <repo> --deploy-sha <sha>] --set-test-date YYYY-MM-DD --clear-exec-blocker`（保持 `提测日期` 只写一次并保留未解除 `[上线阻塞]`）。重跑 L2 结果变化后再次进入 `/flow` 须同步刷新 `targets` + `blocker` + 状态（禁半写）。
 
 ### 2.3 四类精确停机条件

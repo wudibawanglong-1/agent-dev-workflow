@@ -60,9 +60,10 @@ Base/Wiki 常规读写统一走 `~/.agents/skills/flow/scripts/flow_feishu.py`�
 
 ```bash
 FLOW_FEISHU=~/.agents/skills/flow/scripts/flow_feishu.py
+python3 "$FLOW_FEISHU" status [--check-rev] [--json]
 python3 "$FLOW_FEISHU" get <deliverable_id>
 python3 "$FLOW_FEISHU" init <deliverable_id> --req-id <req_id> --title "<title>"
-python3 "$FLOW_FEISHU" patch <deliverable_id> --status DELIVERING --repo <repo> --branch <branch> --feature-sha <sha> --clear-exec-blocker
+python3 "$FLOW_FEISHU" patch <deliverable_id> --status DELIVERING --repo <repo> --branch <branch> --feature-sha <sha> --verified-sha "" --deploy-sha "" --clear-exec-blocker
 python3 "$FLOW_FEISHU" patch <deliverable_id> --repo <repo> --verified-sha <sha>
 python3 "$FLOW_FEISHU" patch <deliverable_id> --repo <repo> --deploy-sha <sha>
 python3 "$FLOW_FEISHU" find-child <workspace_url> "<title>" [--ensure]
@@ -111,5 +112,5 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
   --prompt-file "<orch_dir>/tail-verify-prompt.md"
 ```
 
-- **调用契约**：编码接力传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md` 与人类新拍板（`orchestrator` 独占维护 `STATE.md` 检查点，`baseline.md`/`pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索）；`<test_dir_root>` 推荐置于本地非易失目录（如 `~/.local/state/agent-flow/test`，严禁污染 Git 工作区）以防重启丢失 `matrix.baseline.md`，多仓产物按 repo 隔离，交付级 `matrix.md` 统一分配稳定 `TC-<digits>` ID 防合并碰撞。
+- **调用契约**：编码接力传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md` 与人类新拍板（`orchestrator` 独占维护 `STATE.md` 检查点，`baseline.md`/`pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索）；运行期 `matrix.md` 放 `<test_dir_root>/<deliverable_id>/`（兼容项目测试适配器），首次校验通过的只读基线锚点 `matrix.baseline.md` 固化于本地非易失 `~/.local/state/agent-flow/baselines/<deliverable_id>/matrix.baseline.md`（防清 `/tmp` 与防飞书文档被人工改降级）；多仓产物按 repo 隔离，交付级 `matrix.md` 统一分配稳定 `TC-<digits>` ID 防合并碰撞。
 - **退出路由与收尾规则**：权威定义见 [`../SKILL.md`](../SKILL.md) §2.2–§2.3，本文件不再重复描述。

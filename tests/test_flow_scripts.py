@@ -97,6 +97,89 @@ class TestFlowFeishuPartialMerge(unittest.TestCase):
             "[repo-b] [FUSE] schema mismatch\n[上线阻塞] Nacos key pending",
         )
 
+    def test_single_repo_clears_legacy_unscoped_blocker_and_no_substring_false_positive(self) -> None:
+        # 1) Strict prefix check: "[repo-a]" mentioned inside repo-b release blocker text must NOT match repo-a
+        self.assertFalse(flow_feishu._has_repo_tag("[上线阻塞][repo-b] waiting on [repo-a] contract", "repo-a"))
+        self.assertFalse(flow_feishu._has_repo_tag("[上线阻塞][repo-b] literal [上线阻塞][repo-a] in body", "repo-a"))
+        self.assertTrue(flow_feishu._has_repo_tag("[上线阻塞][repo-a] Nacos key pending", "repo-a"))
+
+        # 2) Legacy unscoped execution blocker ("env down" / "[BLOCKED] test-env down") on a single-repo row IS cleared
+        legacy_rec = {
+            "record_id": "rec_legacy_1",
+            "deliverable_id": "req-101",
+            "targets": "repo-a@feat/101 (feature=111aaaa, verified=-, deploy=-)",
+            "blocker": "env down\n[BLOCKED] test-env gateway 502\n[上线阻塞] SQL pending",
+            "提测日期": None,
+        }
+        captured: list[dict] = []
+
+        def fake_run_lark(args: list[str], retry_1254291: bool = True) -> dict:
+            if "+record-batch-update" in args:
+                payload = json.loads(args[args.index("--json") + 1])
+                captured.append(payload["update_records"]["rec_legacy_1"])
+            return {"ok": True, "data": {}}
+
+        with mock.patch.object(flow_feishu, "_load_config", return_value={"base_token": "b", "table_id": "t"}), \
+             mock.patch.object(flow_feishu, "_get_record", return_value=legacy_rec), \
+             mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_run_lark), \
+             mock.patch("sys.stdout"):
+            ns = argparse.Namespace(
+                deliverable_id="req-101",
+                status=None,
+                impl_ref=None,
+                targets=None,
+                repo="repo-a",
+                branch=None,
+                feature_sha=None,
+                verified_sha=None,
+                deploy_sha=None,
+                set_test_date=None,
+                set_release_date=None,
+                blocker_exec=None,
+                clear_exec_blocker=True,
+                add_release_blocker=None,
+                clear_release_blocker=False,
+            )
+            self.assertEqual(flow_feishu.cmd_patch(ns), 0)
+
+        self.assertEqual(captured[0]["blocker"], "[上线阻塞] SQL pending")
+
+    def test_status_reconcile_detects_local_ahead_unverified_and_rev_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "demo-repo"
+            repo_dir.mkdir()
+            subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "feat/demo"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "T"], check=True)
+            (repo_dir / "a.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_dir), "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "c1"], check=True, capture_output=True)
+            sha1 = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "--short=7", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            (repo_dir / "a.txt").write_text("v2 hotfix\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-am", "fix: qa bug"], check=True, capture_output=True)
+
+            rec = {
+                "deliverable_id": "req-200",
+                "status": "TESTING",
+                "title": "Demo Feature",
+                "targets": f"demo-repo@feat/demo (feature={sha1}, verified={sha1}, deploy=-)",
+                "impl_ref": "https://example.com/docx/abc @rev:10",
+                "blocker": None,
+                "提测日期": "2026-12-31 00:00",
+            }
+            with mock.patch.object(flow_feishu, "_fetch_latest_doc_rev", return_value="12"):
+                item = flow_feishu._reconcile_record(rec, [root], check_rev=True)
+
+            self.assertEqual(item["health"], "DRIFT")
+            joined = " | ".join(item["signals"])
+            self.assertIn("demo-repo:MISSING_DEPLOY_SHA", joined)
+            self.assertIn("demo-repo:LOCAL_AHEAD(", joined)
+            self.assertIn("IMPL_REV_DRIFT(10->12)", joined)
+
     def test_cmd_patch_rejects_partial_target_without_repo(self) -> None:
         ns = argparse.Namespace(
             deliverable_id="req-100",
