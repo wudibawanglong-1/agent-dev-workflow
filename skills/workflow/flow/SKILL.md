@@ -27,10 +27,11 @@ metadata:
 1. **读取配置与幂等定位**：读取 `${FLOW_CONFIG:-~/.config/agent-flow/feishu.json}`（若未设置且不存在，则回退读取 `~/.config/agent-req/feishu.json`）。未传 `deliverable_id` 时从 PRD/主题生成简短稳定 ID（如 `<req_id>` 或 `<req_id>-part-a`）。先在 Base 按 `deliverable_id` 查询并在 `active_folder_node_token`（`活跃需求`）下列子节点匹配：**若已存在且已离开 `DESIGN`（如 `DELIVERING`/`TESTING`/`CLOSED`），仅返回当前真实阶段与下一动作，严禁回退状态或覆盖 `blocker`**；仅明确要求重新设计时才重开。
 2. **初始化节点与台账**：不存在时在 `活跃需求` 下创建 Wiki 目录节点 `<deliverable_id> <title>`，并在 Base 新增行：`deliverable_id`、`req_id`、`title`、`status=["DESIGN"]`、`workspace_url=<新节点纯文本 https://... URL>`（**严禁**写入 Markdown `[url](url)` 链接）。
 3. **原地交接设计**：直接在当前交互窗口进入 `prd-to-design`（**零嵌套、不开额外套壳层**），全程由 `prd-to-design` 自行维护其只读摸底、澄清、双审与封板流程。
-4. **封板落账**：用户确认设计封板后，核验 `技术实施方案`（及可选 `技术评审稿`）位于 `workspace_url` 下，读取实施方案当前 `revision_id`，写回 Base：`impl_ref="<impl_url> @rev:<revision_id>"`、`status=["READY"]`、清空 `blocker`（`null`），并输出一行交接指令：
+4. **封板落账与可选自动开交付窗**：用户确认设计封板后，核验 `技术实施方案`（及可选 `技术评审稿`）位于 `workspace_url` 下，读取实施方案当前 `revision_id`，写回 Base：`impl_ref="<impl_url> @rev:<revision_id>"`、`status=["READY"]`、清空 `blocker`（`null`），并输出一行交接指令：
    ```text
    /flow deliver <deliverable_id>
    ```
+   若用户明确要求「封板并开窗交付」，调用 `python3 ~/.agents/skills/flow/scripts/handoff_window.py <deliverable_id> --title "<需求短名>"`（自动创建并命名 `<需求短名>-orch`、继承项目、锁定模型且幂等防重；仅说「封板」时不擅自开写，脚本返回非 0 时退回上面那行手动指令）。
 
 ---
 
