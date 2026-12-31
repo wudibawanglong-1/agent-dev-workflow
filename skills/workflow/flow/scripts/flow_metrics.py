@@ -507,6 +507,58 @@ def cmd_collect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _spawn_post_flow_flywheel(
+    deliverable_id: str,
+    stage: str,
+    fields: dict[str, Any],
+    collected: dict[str, Any],
+    ledger_rec: dict[str, Any] | None,
+) -> bool:
+    """Asynchronously trigger 0-Token-gated `dev-flywheel post-flow` without blocking /flow."""
+    cli_py = WORKFLOW_REPO_ROOT / "flywheel/cli.py"
+    if not cli_py.is_file():
+        return False
+    log_dir = Path(
+        os.environ.get("DEV_FLYWHEEL_STATE_DIR", Path.home() / ".local/state/dev-flywheel")
+    ) / "logs"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        compact_metrics = {
+            **fields,
+            "review_wont_fix": collected.get("review_wont_fix", 0),
+        }
+        cmd = [
+            sys.executable,
+            str(cli_py),
+            "post-flow",
+            deliverable_id,
+            "--stage",
+            stage,
+            "--metrics-json",
+            json.dumps(compact_metrics, ensure_ascii=False),
+            "--deliver",
+        ]
+        req_id = str((ledger_rec or {}).get("req_id") or "").strip()
+        if req_id:
+            cmd.extend(["--req-id", req_id])
+        for entry in flow_feishu._parse_targets((ledger_rec or {}).get("targets")):
+            br = entry.get("branch")
+            if "repo" in entry and br and br != "-":
+                cmd.extend(["--branch", br])
+
+        with (log_dir / "post-flow.log").open("a", encoding="utf-8") as fh:
+            subprocess.Popen(
+                cmd,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        return True
+    except Exception:
+        return False
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     _, cfg = _load_config_with_path()
     tbl = ensure_metrics_table(cfg)
@@ -540,7 +592,20 @@ def cmd_sync(args: argparse.Namespace) -> int:
         ])
         action = "created"
 
-    print(json.dumps({"ok": True, "action": action, "table_id": metrics_tid, "fields": fields}, ensure_ascii=False))
+    flywheel_spawned = False
+    if not args.no_flywheel:
+        stage_val = fields["stage"][0] if isinstance(fields.get("stage"), list) and fields["stage"] else "TESTING"
+        flywheel_spawned = _spawn_post_flow_flywheel(
+            args.deliverable_id, stage_val, fields, collected, ledger_rec
+        )
+
+    print(json.dumps({
+        "ok": True,
+        "action": action,
+        "table_id": metrics_tid,
+        "flywheel_spawned": flywheel_spawned,
+        "fields": fields,
+    }, ensure_ascii=False))
     return 0
 
 
@@ -609,6 +674,7 @@ def main() -> int:
     p_syn.add_argument("--date", default=None, help="YYYY-MM-DD")
     p_syn.add_argument("--ledger", action="append", default=[], help="Extra review-loop ledger.md paths")
     p_syn.add_argument("--refresh-workflow-sha", action="store_true")
+    p_syn.add_argument("--no-flywheel", action="store_true", help="Skip async post-flow flywheel check")
     p_syn.add_argument("--dry-run", action="store_true")
     p_syn.set_defaults(func=cmd_sync)
 

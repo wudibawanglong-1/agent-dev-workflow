@@ -370,5 +370,82 @@ class TestFlowMetricsAndAttribution(unittest.TestCase):
             self.assertEqual(set(summary["by_workflow_sha"].keys()), {"abc0001", "fff9999"})
 
 
+class TestPostFlowGatedEvaluation(unittest.TestCase):
+    def test_clean_flow_exits_at_zero_tokens_and_anomalies_trigger_chain_eval(self) -> None:
+        from flywheel import cli as fw_cli
+        from flywheel.config import AppConfig
+        from flywheel.evaluate import EvalResult
+        from flywheel.gitops import SyncResult
+        from flywheel.scan import ScanStats
+        from flywheel.state import StateStore
+
+        # 1) Pure gate unit check: clean flow -> False; hotfix / high FP / prod escape -> True
+        clean_run = {"signals_json": json.dumps({"flags": [], "pushbacks": []})}
+        ok_trig, ok_reasons = fw_cli.should_trigger_post_flow_eval(
+            [clean_run],
+            {"hotfix_count": 0, "prod_verdict": ["GREEN"], "prod_defects": 0, "review_fixes": 5, "review_fp_rate": 0.2},
+        )
+        self.assertFalse(ok_trig)
+        self.assertEqual(ok_reasons, [])
+
+        bad_trig, bad_reasons = fw_cli.should_trigger_post_flow_eval(
+            [clean_run],
+            {"hotfix_count": 1, "prod_verdict": ["YELLOW"], "review_fixes": 2, "review_wont_fix": 4, "review_fp_rate": 0.6667},
+        )
+        self.assertTrue(bad_trig)
+        self.assertIn("metric:hotfix_rework", bad_reasons)
+        self.assertIn("metric:prod_escape_or_warn", bad_reasons)
+        self.assertIn("metric:high_review_fp_rate", bad_reasons)
+
+        # 2) End-to-end cmd_post_flow: clean flow marks run evaluated with 0 evaluator invocations
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg = AppConfig(repo_root=REPO_ROOT, state_dir=t / "state", db_path=t / "state/state.sqlite")
+            store = StateStore(cfg.db_path)
+            store.upsert_run({
+                "source": "agy-ui", "source_id": "conv-clean-1", "origin": "combat",
+                "workflow_key": "demand:900001", "stage": "Delivery",
+                "ended_at": "2026-12-31T10:00:00+08:00", "status": "scanned",
+                "cursor": {"max_step": 12},
+                "signals": {"core_skills": ["flow", "orchestrator"], "flags": [], "pushbacks": []},
+            })
+
+            with mock.patch.object(fw_cli, "load_config", return_value=cfg), \
+                 mock.patch.object(fw_cli, "sync_from_origin", return_value=SyncResult(status="up_to_date")), \
+                 mock.patch.object(fw_cli, "scan_incremental", return_value=ScanStats(0, 0, 0, 0)), \
+                 mock.patch.object(fw_cli, "CodexIsolatedEvaluator") as mock_eval_cls, \
+                 mock.patch("sys.stdout"):
+                rc_clean = fw_cli.main([
+                    "post-flow", "req-900001", "--req-id", "900001", "--stage", "TESTING",
+                    "--metrics-json", json.dumps({"hotfix_count": 0, "review_fixes": 4, "review_fp_rate": 0.2}),
+                ])
+                self.assertEqual(rc_clean, 0)
+                mock_eval_cls.assert_not_called()
+                self.assertEqual(store.get_run("agy-ui", "conv-clean-1")["status"], "evaluated")
+
+            # 3) When hotfix rework anomaly arrives on TESTING re-verify, evaluator IS called with metrics snapshot
+            captured_dossiers: list[str] = []
+
+            def fake_eval(dossier_md: str, **_kw):
+                captured_dossiers.append(dossier_md)
+                return EvalResult(ok=True, decision="observe", summary="track hotfix pattern")
+
+            mock_inst = mock.MagicMock()
+            mock_inst.evaluate.side_effect = fake_eval
+            with mock.patch.object(fw_cli, "load_config", return_value=cfg), \
+                 mock.patch.object(fw_cli, "sync_from_origin", return_value=SyncResult(status="up_to_date")), \
+                 mock.patch.object(fw_cli, "scan_incremental", return_value=ScanStats(0, 0, 0, 0)), \
+                 mock.patch.object(fw_cli, "CodexIsolatedEvaluator", return_value=mock_inst), \
+                 mock.patch("sys.stdout"):
+                rc_anom = fw_cli.main([
+                    "post-flow", "req-900001", "--req-id", "900001", "--stage", "TESTING",
+                    "--metrics-json", json.dumps({"hotfix_count": 1, "review_fixes": 4, "review_fp_rate": 0.2}),
+                ])
+                self.assertEqual(rc_anom, 0)
+                self.assertEqual(len(captured_dossiers), 1)
+                self.assertIn("hotfix_count", captured_dossiers[0])
+                self.assertIn("demand:900001", captured_dossiers[0])
+
+
 if __name__ == "__main__":
     unittest.main()

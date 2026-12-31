@@ -8,6 +8,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -48,15 +49,19 @@ HIGH_SIGNAL_FLAGS = frozenset({
 })
 
 
-def _acquire_lock(lock_path: Path):
+def _acquire_lock(lock_path: Path, wait_sec: float = 0.0):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fh = lock_path.open("w")
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        fh.close()
-        return None
-    return fh
+    deadline = time.monotonic() + max(0.0, wait_sec)
+    while True:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                return None
+            time.sleep(0.25)
 
 
 def _pick_candidates(store: StateStore, cfg: AppConfig) -> List[Dict]:
@@ -504,6 +509,257 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     return rc
 
 
+def _match_deliverable_runs(
+    all_runs: List[Dict],
+    deliverable_id: str,
+    req_id: str = "",
+    branches: Tuple[str, ...] = (),
+) -> List[Dict]:
+    """Match combat runs belonging to a deliverable across design, coding, review, and verification."""
+    needles = [n.strip() for n in (deliverable_id, req_id, *branches) if n and n.strip() and n.strip() != "-"]
+    if not needles:
+        return []
+    matched: List[Dict] = []
+    for r in all_runs:
+        if r.get("origin") != "combat":
+            continue
+        wf = str(r.get("workflow_key") or "")
+        sig_raw = str(r.get("signals_json") or "")
+        hay = f"{wf}\n{sig_raw}"
+        if any(n in hay for n in needles):
+            matched.append(r)
+    return matched
+
+
+def should_trigger_post_flow_eval(
+    fresh_runs: List[Dict],
+    metrics: Optional[Dict[str, object]] = None,
+) -> Tuple[bool, List[str]]:
+    """0-Token signal & quality-metric gate: return (should_eval, reasons).
+
+    Clean, high-quality flows exit immediately at 0 LLM tokens; evaluation fires
+    ONLY when objective transcript friction or delivery quality anomalies exist.
+    """
+    reasons: List[str] = []
+    seen_flags = set()
+    total_pb = 0
+    for r in fresh_runs:
+        sig = json.loads(r.get("signals_json") or "{}")
+        for fl in sig.get("flags") or []:
+            if fl in HIGH_SIGNAL_FLAGS and fl not in seen_flags:
+                seen_flags.add(fl)
+                reasons.append(f"flag:{fl}")
+        total_pb += len(sig.get("pushbacks") or [])
+
+    m = metrics or {}
+
+    def _fnum(key: str) -> float:
+        val = m.get(key)
+        if isinstance(val, list):
+            val = val[0] if val else 0
+        try:
+            return float(val or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    hotfix = int(_fnum("hotfix_count"))
+    prod_defects = int(_fnum("prod_defects"))
+    verdict_raw = m.get("prod_verdict")
+    if isinstance(verdict_raw, list):
+        verdict_raw = verdict_raw[0] if verdict_raw else ""
+    prod_verdict = str(verdict_raw or "").upper()
+    fp_rate = _fnum("review_fp_rate")
+    rev_fixes = int(_fnum("review_fixes"))
+    rev_wf = int(_fnum("review_wont_fix"))
+    rev_total = rev_fixes + rev_wf
+    if rev_total == 0 and fp_rate > 0 and fp_rate < 1.0 and rev_fixes > 0:
+        rev_total = int(round(rev_fixes / max(0.01, 1.0 - fp_rate)))
+    self_fails = int(_fnum("self_caught_fails"))
+    metric_pb = max(total_pb, int(_fnum("human_pushbacks")))
+
+    if hotfix >= 1:
+        reasons.append("metric:hotfix_rework")
+    if prod_defects >= 1 or prod_verdict in {"YELLOW", "RED"}:
+        reasons.append("metric:prod_escape_or_warn")
+    if metric_pb >= 2 and "flag:repeated_user_pushback" not in reasons:
+        reasons.append("metric:repeated_pushbacks")
+    if fp_rate >= 0.50 and rev_total >= 4:
+        reasons.append("metric:high_review_fp_rate")
+    if self_fails >= 3:
+        reasons.append("metric:excessive_internal_retries")
+
+    return (bool(reasons), reasons)
+
+
+def _format_metrics_context(deliverable_id: str, stage: str, metrics: Dict[str, object]) -> str:
+    if not metrics:
+        return ""
+
+    def _scalar(v: object) -> object:
+        return v[0] if isinstance(v, list) and v else v
+
+    lines = [
+        f"## 本单交付质量度量快照（`{redact_text(deliverable_id, 60)}` · `{stage}`）",
+        f"- 提测后打回热修次数（`hotfix_count`）：`{_scalar(metrics.get('hotfix_count', 0))}`",
+        f"- 线上观测结论（`prod_verdict` / `prod_defects`）：`{_scalar(metrics.get('prod_verdict', 'PENDING'))}` / `{_scalar(metrics.get('prod_defects', 0))}`",
+        f"- 左移终审有效修复（`review_fixes`）：`{_scalar(metrics.get('review_fixes', 0))}` | 审查假阳性率（`review_fp_rate`）：`{_scalar(metrics.get('review_fp_rate', 0.0))}`",
+        f"- 内部自检返工轮次（`self_caught_fails`）：`{_scalar(metrics.get('self_caught_fails', 0))}` | 人工纠偏（`human_pushbacks`）：`{_scalar(metrics.get('human_pushbacks', 0))}`",
+        f"- 纯执行耗时 / 总千 Token：`{_scalar(metrics.get('exec_minutes', 0.0))}m` / `{_scalar(metrics.get('total_k_tokens', 0.0))} kTok`（`workflow_sha={_scalar(metrics.get('workflow_sha', 'unknown'))}`）",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_post_flow(args: argparse.Namespace) -> int:
+    """Event-driven post-deliverable flywheel check triggered on /flow TESTING or CLOSED."""
+    cfg = load_config()
+    ensure_state_dirs(cfg)
+    lock = _acquire_lock(cfg.state_dir / "tick.lock", wait_sec=5.0)
+    if lock is None:
+        print(json.dumps({"ok": True, "skipped": "lock_held"}))
+        return 0
+
+    try:
+        store = StateStore(cfg.db_path)
+        deliverable_id = args.deliverable_id.strip()
+        stage = (args.stage or "TESTING").upper()
+        metrics: Dict[str, object] = {}
+        if args.metrics_json:
+            try:
+                metrics = json.loads(args.metrics_json)
+            except json.JSONDecodeError:
+                metrics = {}
+
+        # 1. 0-Token PR sync + immediate transcript scan + immediate Watch progression
+        sync_res = sync_from_origin(cfg, store)
+        scan_stats = scan_incremental(store, cfg, max_age_days=14, dry_run=args.dry_run)
+        settled = evaluate_watches(cfg, store)
+        for item in settled:
+            if item["status"] == "red" and args.deliver:
+                card = build_status_card(
+                    title=f"[Watch 红灯] {item['target']} · {item['proposal_id']}",
+                    color="red",
+                    tag="回归告警",
+                    metrics=[("提案", item["proposal_id"]), ("目标", item["target"]), ("复现次数", str(item["verdict"]["recurrences"]))],
+                    body_md=f"合入后真实实战中目标问题再次复现。\n如需一键回滚，运行：`dev-flywheel revert {item['proposal_id']}`",
+                    ref=item["proposal_id"],
+                )
+                send_personal_card(cfg, card, f"watch-red:{item['proposal_id']}", dry_run=args.dry_run)
+
+        all_runs = store.list_runs(limit=300)
+        branches = tuple(b.strip() for b in (args.branch or []) if b and b.strip())
+        matched = _match_deliverable_runs(all_runs, deliverable_id, req_id=args.req_id, branches=branches)
+        fresh_runs = [r for r in matched if r.get("status") in {"scanned", "retry"}]
+
+        triggered, reasons = should_trigger_post_flow_eval(fresh_runs, metrics)
+        out: Dict[str, object] = {
+            "ok": True,
+            "deliverable": redact_text(deliverable_id, 80),
+            "stage": stage,
+            "sync": sync_res.status,
+            "matched_runs": len(matched),
+            "fresh_runs": len(fresh_runs),
+            "watches_settled": settled,
+            "triggered": triggered,
+            "reasons": reasons,
+        }
+
+        if not triggered:
+            # Clean flow: 0 LLM tokens spent; mark fresh runs evaluated so daily/weekly won't re-chew them
+            if not args.dry_run:
+                for r in fresh_runs:
+                    step = json.loads(r.get("cursor_json") or "{}").get("max_step", 0)
+                    store.mark_run_status(r["source"], r["source_id"], "evaluated", evaluated_cursor=step)
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+
+        dedup_hash = hashlib.sha256(f"{deliverable_id}:{stage}:{','.join(sorted(reasons))}".encode()).hexdigest()[:16]
+        eval_kv_key = f"post_flow_eval:{dedup_hash}"
+        if store.get_kv(eval_kv_key) and not args.force:
+            out["skipped_eval"] = "already_evaluated_for_stage_reasons"
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+
+        chain_runs = (fresh_runs or matched)[:5]
+        skills_union: List[str] = []
+        for r in chain_runs:
+            for sk in json.loads(r.get("signals_json") or "{}").get("core_skills") or []:
+                if sk not in skills_union:
+                    skills_union.append(sk)
+        fp = hashlib.sha256(f"post_flow:{','.join(sorted(skills_union))}:{','.join(sorted(reasons))}".encode()).hexdigest()[:16]
+        if store.active_or_cooling_proposal(fp) and not args.force:
+            out["skipped_eval"] = "active_or_cooling_proposal"
+            if not args.dry_run:
+                for r in fresh_runs:
+                    step = json.loads(r.get("cursor_json") or "{}").get("max_step", 0)
+                    store.mark_run_status(r["source"], r["source_id"], "evaluated", evaluated_cursor=step)
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+
+        if args.no_eval:
+            out["skipped_eval"] = "no_eval_flag"
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+
+        metrics_md = _format_metrics_context(deliverable_id, stage, metrics)
+        chain_md = render_dossier(chain_runs, redact=True, title=f"Post-Flow Chain Dossier ({stage} · {', '.join(reasons)})")
+        full_dossier = f"{metrics_md}{chain_md}"
+
+        evaluator = CodexIsolatedEvaluator(cfg, store)
+        ev = evaluator.evaluate(full_dossier)
+        out["eval_ok"] = ev.ok
+        out["decision"] = ev.decision
+        if not ev.ok:
+            out["failure_kind"] = ev.failure_kind
+            print(json.dumps(out, ensure_ascii=False))
+            return 1
+
+        if ev.decision == "propose":
+            pid = store.next_proposal_id()
+            pr = create_proposal_pr(cfg, pid, ev, dry_run=args.dry_run)
+            out["proposal_id"] = pid
+            out["pr_ok"] = pr.ok
+            out["pr_url"] = pr.pr_url
+            if not args.dry_run:
+                store.upsert_proposal({
+                    "id": pid,
+                    "fingerprint": fp,
+                    "run_ids": [r["source_id"] for r in chain_runs],
+                    "target": ev.target,
+                    "root_cause": ev.root_cause,
+                    "hypothesis": ev.hypothesis,
+                    "base_sha": pr.base_sha,
+                    "patch_hash": pr.patch_hash,
+                    "branch": pr.branch,
+                    "pr_number": pr.pr_number,
+                    "pr_url": pr.pr_url,
+                    "status": pr.status,
+                })
+            if pr.ok and args.deliver:
+                card = build_pr_card(
+                    proposal_id=pid,
+                    target=ev.target,
+                    fix_layer=ev.fix_layer,
+                    summary=ev.summary,
+                    hypothesis=ev.hypothesis,
+                    counter_risk=ev.counter_risk,
+                    diff_stat=pr.diff_stat,
+                    pr_url=pr.pr_url,
+                )
+                send_personal_card(cfg, card, f"pr-open:{pid}", dry_run=args.dry_run)
+
+        if not args.dry_run:
+            store.set_kv(eval_kv_key, now_iso())
+            for r in fresh_runs:
+                step = json.loads(r.get("cursor_json") or "{}").get("max_step", 0)
+                store.mark_run_status(r["source"], r["source_id"], "evaluated", evaluated_cursor=step)
+
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    finally:
+        lock.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dev-flywheel", description="Personal AI dev-workflow evaluation flywheel")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -569,6 +825,18 @@ def build_parser() -> argparse.ArgumentParser:
     shp.set_defaults(func=cmd_show)
 
     sub.add_parser("doctor", help="Verify symlinks, git hooks, privacy gate, and telemetry").set_defaults(func=cmd_doctor)
+
+    pfp = sub.add_parser("post-flow", help="Event-driven 0-Token-gated evaluation after /flow TESTING or CLOSED")
+    pfp.add_argument("deliverable_id", help="Deliverable ID reaching TESTING or CLOSED")
+    pfp.add_argument("--stage", choices=("TESTING", "CLOSED"), default="TESTING")
+    pfp.add_argument("--metrics-json", default="", help="Compact JSON snapshot from flow_metrics.py")
+    pfp.add_argument("--req-id", default="", help="Optional requirement ID for cross-window stitching")
+    pfp.add_argument("--branch", action="append", default=[], help="Optional git branch names for stitching")
+    pfp.add_argument("--deliver", action="store_true", help="Send Feishu DM card when a PR or RED watch fires")
+    pfp.add_argument("--dry-run", action="store_true")
+    pfp.add_argument("--no-eval", action="store_true", help="Run 0-Token scan & Watch progression only")
+    pfp.add_argument("--force", action="store_true")
+    pfp.set_defaults(func=cmd_post_flow)
     return p
 
 
