@@ -398,8 +398,11 @@ def query_orch_telemetry(days: int = 7, db_path: Optional[Path] = None) -> Dict[
             "SELECT runner, COUNT(*) AS n, SUM(CASE WHEN exit_code=0 THEN 1 ELSE 0 END) AS ok, "
             "AVG(duration_seconds) AS avg_dur, MAX(duration_seconds) AS max_dur, "
             "SUM(CASE WHEN duration_seconds > 1800 THEN 1 ELSE 0 END) AS gt30m "
-            "FROM runs WHERE ts >= datetime('now', ?) GROUP BY runner",
-            (f"-{days} days",),
+            "FROM runs WHERE "
+            "(typeof(ts) = 'integer' AND ts >= CAST(strftime('%s', 'now', ?) AS INTEGER)) "
+            "OR (typeof(ts) != 'integer' AND ts >= datetime('now', ?)) "
+            "GROUP BY runner",
+            (f"-{days} days", f"-{days} days"),
         ).fetchall()
         conn.close()
         return {r["runner"]: dict(r) for r in rows}

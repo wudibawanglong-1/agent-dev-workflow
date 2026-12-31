@@ -17,6 +17,8 @@
   "base_token": "<base_obj_token>",
   "table_id": "<table_id>",
   "table_name": "需求台账",
+  "metrics_table_id": "<optional_metrics_table_id_auto_filled_by_flow_metrics_ensure_table>",
+  "metrics_table_name": "交付度量",
   "archive_month_format": "%Y%m",
   "views": {
     "kanban": "<view_id>",
@@ -69,6 +71,13 @@ python3 "$FLOW_FEISHU" patch <deliverable_id> --repo <repo> --deploy-sha <sha>
 python3 "$FLOW_FEISHU" find-child <workspace_url> "<title>" [--ensure]
 python3 "$FLOW_FEISHU" archive <deliverable_id> [--month YYYYMM]
 
+# 交付质量度量表（同 Base 第 2 张表 `交付度量`，不影响原 `需求台账` 10 列）：
+FLOW_METRICS=~/.agents/skills/flow/scripts/flow_metrics.py
+python3 "$FLOW_METRICS" ensure-table
+python3 "$FLOW_METRICS" sync <deliverable_id> --stage TESTING [--inc-hotfix]
+python3 "$FLOW_METRICS" sync <deliverable_id> --stage CLOSED --prod-verdict GREEN --prod-defects 0
+python3 "$FLOW_METRICS" summary [--json]
+
 # 读取实施方案最新内容与 revision_id（默认 --revision-id -1）
 lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 ```
@@ -99,13 +108,15 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 `/flow deliver` 外层按阶段职责分棒拉起干净子会话，避免单子窗口长链路超时或上下文爆仓：编码期自适应拆批与安全边界换窗由 `orchestrator` 决策，按 `(deliverable_id, repo)` 解析 `<orch_dir>/STATE.md`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`）为唯一交接契约；收尾期拆分为独立幂等短棒，按外部证据（`feature_sha` / `verified_code_sha` / `deploy_sha` / `matrix-report`）自动短路已过阶段：
 
 ```bash
-# 1) 编码接力棒 / Tail-A 整 diff 终审修复棒（会编改 Java 代码，保留或按 --hook-files 启用 Java Hook）
+# 1) 编码接力棒 / Tail-A 整 diff 终审修复棒（带 FLOW_DELIVERABLE_ID 自动归集进程树遥测，保留或按 --hook-files 启用 Java Hook）
+FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="code" \
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --mode accept-edits \
   --cwd "<repo_root>" \
   --prompt-file "<orch_dir>/relay-prompt.md"
 
 # 2) Tail-B 文档/用例生成 & Tail-C 测试环境部署/L2 验收棒（非编改 Java 代码，固定传 --skip-java-hook 防 Stop Hook 误触发）
+FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="verify" \
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --mode accept-edits --skip-java-hook \
   --cwd "<repo_root>" \

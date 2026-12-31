@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from flywheel.config import AppConfig, load_manifest
+from flywheel.config import STATE_DIR, AppConfig, load_manifest
 from flywheel.notify import build_status_card
 from flywheel.scan import check_dirty_repo, query_orch_telemetry
 from flywheel.state import StateStore, now_iso
@@ -98,6 +100,29 @@ def _skill_budget_overages(repo_root: Path) -> List[str]:
     return over
 
 
+def _query_delivery_metrics_summary(cfg: AppConfig) -> Dict[str, Any]:
+    """Best-effort 0-Token lookup of Feishu `交付度量` summary for production weekly digests."""
+    if cfg.state_dir != STATE_DIR:
+        return {}
+    script = cfg.repo_root / "skills/workflow/flow/scripts/flow_metrics.py"
+    if not script.is_file():
+        return {}
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script), "summary", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        data = json.loads(proc.stdout)
+        return data.get("summary") or {} if data.get("ok") else {}
+    except Exception:
+        return {}
+
+
 def build_weekly_digest(cfg: AppConfig, store: StateStore) -> Tuple[str, Dict[str, Any]]:
     """0-Token weekly governance digest aggregated strictly from SQLite + local repo checks."""
     now = datetime.now(SGT)
@@ -138,6 +163,26 @@ def build_weekly_digest(cfg: AppConfig, store: StateStore) -> Tuple[str, Dict[st
     if telem.get("agy"):
         agy_t = telem["agy"]
         lines.append(f"- 7d `agy` 委派：{agy_t['n']} 次（>30m：{agy_t['gt30m']} 次，最长 {int(agy_t['max_dur'] or 0)//60}m）")
+
+    dm = _query_delivery_metrics_summary(cfg)
+    if dm.get("count"):
+        lines.append(f"\n**交付质量度量（累计 {dm['count']} 单 / 已结项 {dm.get('closed_count', 0)} 单）**")
+        lines.append(
+            f"- 一次提测通过率：{dm.get('first_pass_rate', 0) * 100:.1f}%（均热修 {dm.get('avg_hotfix', 0)} 次）"
+            f" | 线上绿灯：{dm.get('prod_green_closed', 0)}/{dm.get('closed_count', 0)}（逃逸缺陷 {dm.get('prod_defects_total', 0)}）"
+        )
+        lines.append(
+            f"- 左移终审均修：{dm.get('avg_review_fixes', 0)} 项（假阳性 {dm.get('avg_review_fp_rate', 0) * 100:.1f}%）"
+            f" | 均纠偏：{dm.get('avg_human_pushbacks', 0)} 次 | 均耗：{dm.get('avg_exec_minutes', 0)}m / {dm.get('avg_total_k_tokens', 0)} kTok"
+        )
+        by_sha = list((dm.get("by_workflow_sha") or {}).items())[-2:]
+        if len(by_sha) >= 2:
+            ab = " vs ".join(
+                f"`{sha}`({v['count']}单:一过{v['first_pass_rate']*100:.0f}%/假阳{v['avg_review_fp_rate']*100:.0f}%)"
+                for sha, v in by_sha
+            )
+            lines.append(f"- 框架版本对比：{ab}")
+
     if open_prs:
         lines.append("\n**待审批 PR**")
         for p in open_prs[:3]:

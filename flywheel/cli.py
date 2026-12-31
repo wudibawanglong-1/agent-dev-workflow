@@ -223,8 +223,13 @@ def cmd_tick(args: argparse.Namespace) -> int:
             else:
                 if args.deliver:
                     ok, detail = send_personal_card(cfg, card, sent_key, dry_run=args.dry_run)
+                    wiki_lines = [card["header"]["title"]["content"]]
+                    for el in (card.get("body") or {}).get("elements") or []:
+                        if el.get("tag") == "markdown" and el.get("text_size") != "notation":
+                            wiki_lines.append(str(el.get("content") or ""))
+                    wiki_body = "\n".join(wiki_lines)
                     wiki_ok, wiki_detail = (
-                        append_wiki_weekly_log(cfg, iso_week, card["header"]["title"]["content"], dry_run=args.dry_run)
+                        append_wiki_weekly_log(cfg, iso_week, wiki_body, dry_run=args.dry_run)
                         if cfg.feishu_wiki_doc
                         else (False, "skipped")
                     )

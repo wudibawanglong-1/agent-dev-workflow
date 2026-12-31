@@ -9,13 +9,13 @@ metadata:
 
 # 需求全生命周期门面（`flow`）
 
-定位为**无状态生命周期门面**，而非大一统编排器。读取本地静态坐标配置 `${FLOW_CONFIG:-~/.config/agent-flow/feishu.json}`（不存在时回退至 `~/.config/agent-req/feishu.json`；Schema、列定义、`lark-cli` 约定与适配器插槽见 [`references/delivery-contract.md`](references/delivery-contract.md)）。
+定位为**无状态生命周期门面**，而非大一统编排器。读本地配置 `${FLOW_CONFIG:-~/.config/agent-flow/feishu.json}`（回退 `~/.config/agent-req/feishu.json`；Schema、列定义、`lark-cli` 约定与适配器见 [`references/delivery-contract.md`](references/delivery-contract.md)）。
 
 ## 硬不变量（反单体、单一事实源）
 
-1. **台账唯一写者**：只有 `/flow` 读写飞书多维表格台账；所有下游技能（`prd-to-design`、`orchestrator`、`review-loop`、`gen-test-case` 及本地配置的上线文档 / L1 / L2 / 发布观测技能）保持 **100% 独立可单跑、零台账钩子**。
-2. **每类事实唯一 SSOT**：飞书 = 需求索引与面向人文档；Git = 代码/分支/SHA；Surefire/JSONL = 测试结果；实时发布校验 = 测试环境已部署镜像；观测系统 = 线上发布观测。**严禁**把细粒度编码批次状态或会话 ID 镜像进飞书台账。
-3. **无状态脚本封装 `lark-cli` 细节与幂等写入**：Base/Wiki 常规读写统一走 `python3 ~/.agents/skills/flow/scripts/flow_feishu.py`（封装 `--as user --json`、URL 剥壳、单选数组、按 `--repo` 局部合并 `targets`/隔离 `blocker`、`提测日期` 只写一次、保护 `[上线阻塞]`、`wiki +move` 禁 `--space-id` 与 `1254291` 重试，零流程逻辑）；读文档正文直调 `lark-cli --as user`。Base **不是分布式锁**（单仓单分支单主控）；Wiki 与 Base 非原子，统一先按 `deliverable_id` 查再建/复用。
+1. **台账唯一写者**：仅 `/flow` 读写飞书台账；所有下游技能（`prd-to-design`、`orchestrator`、`review-loop`、`gen-test-case` 及上线文档 / L1 / L2 / 发布观测技能）保持 **100% 独立可单跑、零台账钩子**。
+2. **每类事实唯一 SSOT**：飞书 = 需求索引与面向人文档；Git = 代码/分支/SHA；Surefire/JSONL = 测试结果；实时发布校验 = 测试环境运行镜像；观测系统 = 线上观测。**严禁**把细粒度编码批次状态或会话 ID 镜像进飞书。
+3. **无状态脚本封装 `lark-cli` 细节与幂等写入**：Base/Wiki 读写走 `python3 ~/.agents/skills/flow/scripts/flow_feishu.py`（封装 `--as user --json`、URL 剥壳、单选数组、按 `--repo` 局部合并 `targets`/隔离 `blocker`、`提测日期` 只写一次、保护 `[上线阻塞]`、`wiki +move` 禁 `--space-id` 与 `1254291` 重试，零流程逻辑），交付度量同步走 `flow_metrics.py`；读文档正文直调 `lark-cli --as user`。Base **非分布式锁**（单仓单分支单主控）；先按 `deliverable_id` 查再建/复用。
 4. **交付粒度 = 独立发版边界**：1 行台账 = 1 个独立发版交付单元（`deliverable_id`）；同批一起发的多仓共享 1 行，独立发版的分卷拆为多行。
 
 ---
@@ -31,28 +31,27 @@ metadata:
    ```text
    /flow deliver <deliverable_id>
    ```
-   若用户明确要求「封板并开窗交付」，调用 `python3 ~/.agents/skills/flow/scripts/handoff_window.py <deliverable_id> --title "<需求短名>"`（自动创建并命名 `<需求短名>-orch`、继承项目、锁定模型且幂等防重；仅说「封板」时不擅自开写，脚本返回非 0 时退回上面那行手动指令）。
+   若明确要求「封板并开窗交付」，调 `python3 ~/.agents/skills/flow/scripts/handoff_window.py <deliverable_id> --title "<需求短名>"`（自动创建 `<需求短名>-orch`、继承项目、锁模型且幂等防重；仅说「封板」时不擅开写，返回非 0 时退回手动指令）。
 
 ---
 
 ## 命令 2：`/flow deliver <deliverable_id>`
 
-交付窗口入口（**幂等对账续跑**，不另设 `/flow resume`）：每次调用都先以真实世界对账，再沿前置条件清单自动推进，直到提测绿灯或命中 4 类停机条件之一。
+交付窗口入口（**幂等对账续跑**，不设 `/flow resume`）：每次先与外部真相对账，再沿前置条件推进至提测绿灯或命中 4 类停机条件。
 
 ### 2.1 启动对账与版本安全门禁
 
-1. 读取配置与 Base 行（校验行存在、`impl_ref` 非空；若状态已是 `CLOSED`/`CANCELLED` 或已上线历史态 `RELEASED` 则停止确认，禁回退 `DELIVERING`）。
+1. 读配置与 Base 行（核验行存在、`impl_ref` 非空；若已是 `CLOSED`/`CANCELLED`/历史态 `RELEASED` 则停止确认，禁回退 `DELIVERING`）。
 2. **外部真相对账与 `TESTING` 增量热修快车道**：按 `(deliverable_id, repo)` 解析 `<orch_dir>`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`），多仓测试产物按 repo 隔离；批量并发体检可直接跑 0-Token `flow_feishu.py status [--check-rev]`。核对仓库、分支、Git 祖先关系、worktree/`HEAD`/远端 push、**最新有效**测试产物（同范围有更新失败时旧 `PASS` 失效）及 `preflight_cmd`：
    - 若台账已是 `TESTING` 且最新有效证据、`verified_code_sha` 与部署镜像全部对齐当前 `HEAD` → 直接短路并**保留原 `提测日期`**；
    - **提测打回热修快车道（Delta Re-verify）**：若台账已是 `TESTING`（存在历史 `verified_code_sha`）且当前 `HEAD` 是原 `verified_code_sha` 的新后代（`fix:` 热修增量）→ 免重跑完整 `orchestrator` 拆批，直接对 `verified_code_sha..HEAD` 做增量门禁核查（跨模块/高风险调 `review-loop --base <verified_code_sha> --committed-only`）并写 `patch --repo <repo> --feature-sha <head> --verified-sha "" --deploy-sha ""` → 按增量影响面跑受影响 L1（新增回归点追加 `TC-*` 并同步刷新飞书用例与非易失 `matrix.baseline.md`）写 `--verified-sha <head>` → 跑棒 C（`deploy_test` + 受影响 L2 + `matrix-report --require-pass`）后落回 `TESTING`（保留首次 `提测日期`）。
-3. **实施稿修订安全门禁（防静默按未审版本编码）**：通过 `lark-cli docs +fetch` 拉取最新 `技术实施方案` 并比对 `revision_id` 与 Base `impl_ref`（多卷实施稿逐份核对）：
-   - 修订号一致 → 直接继续；
-   - 存在更新的 `revision_id` → 做语义 diff：仅措辞/排版微调则静默更新 `impl_ref` 后继续；若涉及外部契约、DB/索引、业务不变量或分期边界变更，立即停机交用户确认后再更新 `impl_ref`。
+3. **实施稿修订安全门禁（防静默按未审版本编码）**：用 `lark-cli docs +fetch` 拉最新 `技术实施方案` 比对 `revision_id` 与 Base `impl_ref`（多卷逐份核对）：
+   - 一致 → 继续；有新 `revision_id` → 做语义 diff：仅措辞/排版微调则静默更新 `impl_ref` 继续；涉外部契约、DB/索引、不变量或分期变更，立即停机待确认后再更新 `impl_ref`。
 4. 更新 Base：`flow_feishu.py patch <deliverable_id> --status DELIVERING [--repo <repo>] --clear-exec-blocker`（自动保留其他仓阻塞与未解除 `[上线阻塞]`）。
 
 ### 2.2 串行多 AGY 自适应接力交付（极薄外层主控）
 
-适配器优先取 `feishu.json` `adapters`，缺省回退本地快捷路由。`/flow deliver` 充当极薄外层控制器，自适应拆批与安全边界换窗交由 `orchestrator` 决策（清晰任务自然单窗跑完；仅在 `orchestrator` 安全边界换窗时串行拉起新 `run_agy.sh --mode accept-edits`，见 `references/delivery-contract.md`）：
+适配器优先取 `feishu.json` `adapters`，缺省回退本地快捷路由。`/flow deliver` 充当极薄外层控制器（拉起子会话统一带 `FLOW_DELIVERABLE_ID=<deliverable_id>` 无感归集进程树遥测），自适应拆批与安全边界换窗交 `orchestrator` 决策（清晰任务单窗跑完；仅在安全边界换窗时串行拉起新 `run_agy.sh --mode accept-edits`，见 `references/delivery-contract.md`）：
 
 1. **分支与基线就绪**：确保干净特性分支/worktree 就绪，核验仓库、分支、`impl_ref` 与 Git 祖先关系，用 `flow_feishu.py patch <deliverable_id> --repo <repo> --branch <branch> --feature-sha <sha>` 按仓局部合并 `targets`（区分 `feature`/`verified`/`deploy` 三 SHA，免手拼整列互踩）。**不把 `baseline.md` 全卷复制进 `<orch_dir>`**（仅冻结 `impl.md`；`baseline.md` 与 `pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索，缺失时按需重核不重跑设计）。
 2. **编码接力循环（`orchestrator` 自适应换窗）**：显式传 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md`（**阻塞编码未决项 == 0** 且范围清晰时免 Plan 确认）及恢复理由/拍板（**由 `orchestrator` 独占更新 `STATE.md`**，外层不直写检查点）。**`/flow` 托管时，通知 `orchestrator` 保留全量构测、整 diff 终审决策权留给收尾交付**。恢复时区分 `STATE.md` 编码完成 SHA 与 `feature_sha`：相等则短路跳过编码；前者是后者祖先时核对增量是否属已确认收尾变更，禁盲目重跑编码。每次 `run_agy.sh` 返回后**严格按序路由**：
@@ -68,7 +67,7 @@ metadata:
      - 先调 `flow_feishu.py find-child <workspace_url> "<title>"` 查子节点（存在则复用；若本地 `matrix.md` 因清 `/tmp` 缺失但飞书用例文档已存在，先 `docs +fetch` 回拉还原 `matrix.md`），并发派发 `adapters.release_doc_skill` 与 `adapters.qa_cases_skill`（默认 `gen-test-case`，固定 `--skip-java-hook`，按联网/凭据配置沙箱；首次校验通过将防偷降级基线固化至非易失 `~/.local/state/agent-flow/baselines/<deliverable_id>/matrix.baseline.md`；`release-doc` 实证阻塞上线项时置顶汇报并以 `--add-release-blocker` 落账）；
      - 基于 `context-pack.md`（若配 `adapters.context_pack_cmd` 先生成）与 `matrix.md` 在干净工作区/隔离 worktree 跑 `adapters.l1_skill`；若缺口补齐改了测试代码，**重跑检查 + commit/push 刷 `--feature-sha <sha> --verified-sha "" --deploy-sha ""` 并重跑 0-Token `context-pack`**；通过后写 `patch --repo <repo> --verified-sha <sha>`。
    - **棒 C｜测试环境部署与 L2 黑盒终验（纯验证棒，固定 `--skip-java-hook`）**：遵循 [`references/delivery-contract.md`](references/delivery-contract.md) §4 部署判据完成 `deploy_test` / `verify-rollout`（写 `patch --repo <repo> --deploy-sha <sha>`）→ 跑 0-Token `adapters.preflight_cmd` → 跑 `adapters.l2_skill`；仅当部署核验与最新 `adapters.matrix_report_cmd --require-pass`（`UNKNOWN == 0`；存在非易失 `matrix.baseline.md` 时透传 `--baseline-matrix`）全过时认定 `PASS`。
-4. **提测落账**：**仅在**测试环境部署核验且最新 `matrix-report --require-pass` 全部 PASS 后，调用 `flow_feishu.py patch <deliverable_id> --status TESTING [--repo <repo> --deploy-sha <sha>] --set-test-date YYYY-MM-DD --clear-exec-blocker`（保持 `提测日期` 只写一次并保留未解除 `[上线阻塞]`）。重跑 L2 结果变化后再次进入 `/flow` 须同步刷新 `targets` + `blocker` + 状态（禁半写）。
+4. **提测落账与度量同步**：**仅在**测试环境部署核验且最新 `matrix-report --require-pass` 全 PASS 后，调 `flow_feishu.py patch <deliverable_id> --status TESTING [--repo <repo> --deploy-sha <sha>] --set-test-date YYYY-MM-DD --clear-exec-blocker`（保持 `提测日期` 只写一次并保留未解除 `[上线阻塞]`），并跑 `flow_metrics.py sync <deliverable_id> --stage TESTING`（热修快车道加 `--inc-hotfix`）落入 `交付度量` 表。重跑 L2 结果变化后再次进入 `/flow` 须同步刷新 `targets` + `blocker` + 状态（禁半写）。
 
 ### 2.3 四类精确停机条件
 
@@ -87,8 +86,8 @@ metadata:
 
 上线确认与归档收口：
 
-1. **人工确认上线事实**：必须向用户核实生产已上线及准确上线日期（**严禁**凭分支合并或测试通过自动推断生产发布）。
-2. **幂等更新与归档**：分别核验 Base 上线日期与 Wiki 节点所在父目录，仅补齐缺失动作——未写时调用 `flow_feishu.py patch <deliverable_id> --status CLOSED --set-release-date YYYY-MM-DD`（仅在确认无未解除上线阻塞时加 `--clear-release-blocker`）；节点未归档时调用 `flow_feishu.py archive <deliverable_id>`（自动按 `archive_month_format` 定位或创建 `YYYYMM` 并安全移入）。
+1. **人工确认上线与观测事实**：向用户核实生产已上线、准确上线日期及线上观测结论（默认 `GREEN`、`0` 缺陷；**严禁**凭分支合并或测试通过自动推断生产发布）。
+2. **幂等更新、度量收口与归档**：分别核验 Base 上线日期与 Wiki 父目录，仅补缺失动作——未写时调 `flow_feishu.py patch <deliverable_id> --status CLOSED --set-release-date YYYY-MM-DD`（确认无未解上线阻塞时加 `--clear-release-blocker`）；调 `flow_metrics.py sync <deliverable_id> --stage CLOSED --prod-verdict <GREEN|YELLOW|RED> --prod-defects <N>` 闭环质量账单；节点未归档时调 `flow_feishu.py archive <deliverable_id>`（按 `archive_month_format` 定位/创建 `YYYYMM` 移入）。
 3. **明确不做的两件事**：
-   - **不强制删除**本地 Git worktree（交由 `worktree.sh land` 或用户自行清理，避免误删未推送工作）；
-   - **不自动关闭**生产发布观测（`adapters.release_watch_skill` 按其自身观测周期独立结项）。
+   - **不强删**本地 Git worktree（交 `worktree.sh land` 或人工清理，防误删未推送改动）；
+   - **不自动关**生产发布观测（`adapters.release_watch_skill` 按自身周期独立结项）。

@@ -25,6 +25,11 @@ def _load_module(name: str, path: Path):
 
 
 flow_feishu = _load_module("flow_feishu", FLOW_SCRIPTS / "flow_feishu.py")
+flow_metrics = _load_module("flow_metrics", FLOW_SCRIPTS / "flow_metrics.py")
+orch_stats = _load_module(
+    "orch_stats_for_flow",
+    REPO_ROOT / "skills/workflow/orchestrator/scripts/orch_stats.py",
+)
 
 
 class TestFlowFeishuPartialMerge(unittest.TestCase):
@@ -235,6 +240,134 @@ class TestCheckRelayVerifier(unittest.TestCase):
             res_ok = json.loads(proc_ok.stdout)
             self.assertFalse(res_ok["stale_continue"])
             self.assertTrue(res_ok["safe_to_trust_state"])
+
+
+class TestFlowMetricsAndAttribution(unittest.TestCase):
+    def test_orch_stats_attributes_deliverable_tokens_across_neon_carbon_and_gpt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            db = t / "metrics.sqlite"
+            m1 = t / "m1.json"
+            m2 = t / "m2.json"
+            m3 = t / "m3.json"
+
+            # 1) Neon coder run via env var FLOW_DELIVERABLE_ID
+            m1.write_text(json.dumps({
+                "exit": 0, "model": "gemini-4-neon-high", "mode": "accept-edits",
+                "conversation_id": "conv-neon-1", "duration_seconds": 120.0,
+                "usage": {"total_tokens": 50_000},
+            }), encoding="utf-8")
+            # 2) Carbon High reviewer run
+            m2.write_text(json.dumps({
+                "exit": 0, "model": "gemini-4-carbon-high", "mode": "plan",
+                "conversation_id": "conv-carbon-1", "duration_seconds": 60.0,
+                "usage": {"total_tokens": 30_000},
+                "deliverable_id": "req-300", "flow_stage": "review_loop",
+            }), encoding="utf-8")
+            # 3) GPT reviewer resumed twice (cumulative max = 40_000, not 65_000)
+            m3.write_text(json.dumps({
+                "exit": 0, "model": "gpt-6.3-astra", "effort": "medium",
+                "session_id": "gpt-sess-1", "duration_seconds": 30.0,
+                "tokens_used": 25_000,
+            }), encoding="utf-8")
+
+            with mock.patch.dict("os.environ", {"FLOW_DELIVERABLE_ID": "req-300", "FLOW_STAGE": "code"}, clear=False):
+                orch_stats.cmd_record(str(m1), "agy", resumed=False, db_path=db)
+                orch_stats.cmd_record(str(m2), "agy", resumed=False, db_path=db)
+                orch_stats.cmd_record(str(m3), "gpt", resumed=False, db_path=db)
+                m3.write_text(json.dumps({
+                    "exit": 0, "model": "gpt-6.3-astra", "effort": "medium",
+                    "session_id": "gpt-sess-1", "duration_seconds": 30.0,
+                    "tokens_used": 40_000,
+                }), encoding="utf-8")
+                orch_stats.cmd_record(str(m3), "gpt", resumed=True, db_path=db)
+
+            agg = orch_stats.aggregate_deliverable("req-300", db_path=db)
+            self.assertEqual(agg["runs"], 4)
+            self.assertEqual(agg["duration_minutes"], 4.0)
+            self.assertEqual(agg["agy_tokens"], 80_000)
+            self.assertEqual(agg["carbon_tokens"], 30_000)
+            self.assertEqual(agg["gpt_tokens"], 40_000)
+            self.assertEqual(agg["total_tokens"], 120_000)
+
+    def test_metrics_upsert_preserves_testing_artifacts_and_workflow_sha_on_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ledger = t / "ledger.md"
+            ledger.write_text(
+                "| ID | 结论 |\n|---|---|\n"
+                "| R1-1 | `FIX` |\n"
+                "| R1-2 | `SIMPLIFY` |\n"
+                "| R1-3 | `WONT_FIX` |\n"
+                "| R1-4 | `WONT_FIX` |\n",
+                encoding="utf-8",
+            )
+            fixes, wf = flow_metrics._scan_review_ledgers("nonexistent-id", extra_ledgers=[ledger])
+            self.assertEqual(fixes, 2)
+            self.assertEqual(wf, 2)
+
+            # Simulate TESTING snapshot already in Feishu, followed days later by CLOSED after /tmp cleanup
+            existing = {
+                "record_id": "rec_m_1",
+                "deliverable_id": "req-300",
+                "title": "Metrics Loop",
+                "stage": "TESTING",
+                "workflow_sha": "abc0001",
+                "hotfix_count": 1,
+                "prod_verdict": "PENDING",
+                "prod_defects": 0,
+                "review_fixes": 3,
+                "review_fp_rate": 0.25,
+                "self_caught_fails": 2,
+                "human_pushbacks": 1,
+                "env_blocks": 1,
+                "exec_minutes": 45.5,
+                "total_k_tokens": 320.0,
+            }
+            empty_post_tmp_collected = {
+                "deliverable_id": "req-300",
+                "title": "Metrics Loop",
+                "workflow_sha": "fff9999",
+                "review_fixes": 0,
+                "review_wont_fix": 0,
+                "review_fp_rate": 0.0,
+                "self_caught_fails": 0,
+                "human_pushbacks": 1,
+                "exec_minutes": 48.0,
+                "total_k_tokens": 330.0,
+            }
+            ns_close = argparse.Namespace(
+                stage="CLOSED",
+                title=None,
+                hotfix_count=None,
+                inc_hotfix=False,
+                prod_verdict="GREEN",
+                prod_defects=0,
+                review_fixes=None,
+                review_fp_rate=None,
+                self_caught_fails=None,
+                human_pushbacks=None,
+                env_blocks=None,
+                date="2026-12-31",
+                refresh_workflow_sha=False,
+            )
+            fields = flow_metrics.build_upsert_fields(empty_post_tmp_collected, existing, ns_close)
+            self.assertEqual(fields["stage"], ["CLOSED"])
+            self.assertEqual(fields["workflow_sha"], "abc0001")  # Locked to TESTING version for fair A/B
+            self.assertEqual(fields["hotfix_count"], 1)
+            self.assertEqual(fields["prod_verdict"], ["GREEN"])
+            self.assertEqual(fields["review_fixes"], 3)  # Not wiped to 0 when /tmp is gone
+            self.assertEqual(fields["review_fp_rate"], 0.25)
+            self.assertEqual(fields["total_k_tokens"], 330.0)
+
+            summary = flow_metrics.summarize_records([
+                {**existing, "stage": "CLOSED", "hotfix_count": 0, "prod_verdict": "GREEN"},
+                {**existing, "stage": "CLOSED", "workflow_sha": "fff9999", "hotfix_count": 1, "prod_verdict": "YELLOW", "prod_defects": 1},
+            ])
+            self.assertEqual(summary["count"], 2)
+            self.assertEqual(summary["first_pass_rate"], 0.5)
+            self.assertEqual(summary["prod_defects_total"], 1)
+            self.assertEqual(set(summary["by_workflow_sha"].keys()), {"abc0001", "fff9999"})
 
 
 if __name__ == "__main__":

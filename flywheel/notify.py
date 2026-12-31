@@ -223,12 +223,19 @@ def send_personal_card(
 
 
 def append_wiki_weekly_log(cfg: AppConfig, iso_week: str, summary_text: str, *, dry_run: bool = False) -> Tuple[bool, str]:
-    """Optional Feishu Wiki cloud persistence: append weekly digest summary directly to user's Feishu Wiki."""
+    """Optional Feishu Wiki cloud persistence: append weekly digest & quality metrics directly to user's Feishu Wiki."""
     doc = cfg.feishu_wiki_doc
     if not doc:
         return False, "feishu_wiki_doc_not_configured"
-    safe = redact_text(summary_text, max_chars=900).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    xml = f"<p><b>[{iso_week}]</b> {safe}</p>"
+    safe = redact_text(summary_text, max_chars=1800)
+    paras = [f"<p><b>[{iso_week}] 开发与交付质量周度复盘</b></p>"]
+    for raw_ln in safe.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        esc = ln.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        paras.append(f"<p>{esc}</p>")
+    xml = "".join(paras)
     if dry_run:
         return True, "wiki_dry_run"
     cmd = [
