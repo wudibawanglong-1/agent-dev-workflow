@@ -71,11 +71,11 @@ python3 "$FLOW_FEISHU" patch <deliverable_id> --repo <repo> --deploy-sha <sha>
 python3 "$FLOW_FEISHU" find-child <workspace_url> "<title>" [--ensure]
 python3 "$FLOW_FEISHU" archive <deliverable_id> [--month YYYYMM]
 
-# 交付质量度量表（同 Base 第 2 张表 `交付度量`，不影响原 `需求台账` 10 列）：
+# 交付质量度量表（同 Base 第 2 张表 `交付度量`，旁路 --best-effort 绝不阻塞主台账）：
 FLOW_METRICS=~/.agents/skills/flow/scripts/flow_metrics.py
 python3 "$FLOW_METRICS" ensure-table
-python3 "$FLOW_METRICS" sync <deliverable_id> --stage TESTING [--inc-hotfix]
-python3 "$FLOW_METRICS" sync <deliverable_id> --stage CLOSED --prod-verdict GREEN --prod-defects 0
+python3 "$FLOW_METRICS" sync <deliverable_id> --stage TESTING [--inc-hotfix] --best-effort
+python3 "$FLOW_METRICS" sync <deliverable_id> --stage CLOSED --prod-verdict GREEN --prod-defects 0 --best-effort
 python3 "$FLOW_METRICS" summary [--json]
 
 # 读取实施方案最新内容与 revision_id（默认 --revision-id -1）

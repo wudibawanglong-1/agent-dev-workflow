@@ -67,7 +67,7 @@ metadata:
      - 先调 `flow_feishu.py find-child <workspace_url> "<title>"` 查子节点（存在则复用；若本地 `matrix.md` 因清 `/tmp` 缺失但飞书用例文档已存在，先 `docs +fetch` 回拉还原 `matrix.md`），并发派发 `adapters.release_doc_skill` 与 `adapters.qa_cases_skill`（默认 `gen-test-case`，固定 `--skip-java-hook`，按联网/凭据配置沙箱；首次校验通过将防偷降级基线固化至非易失 `~/.local/state/agent-flow/baselines/<deliverable_id>/matrix.baseline.md`；`release-doc` 实证阻塞上线项时置顶汇报并以 `--add-release-blocker` 落账）；
      - 基于 `context-pack.md`（若配 `adapters.context_pack_cmd` 先生成）与 `matrix.md` 在干净工作区/隔离 worktree 跑 `adapters.l1_skill`；若缺口补齐改了测试代码，**重跑检查 + commit/push 刷 `--feature-sha <sha> --verified-sha "" --deploy-sha ""` 并重跑 0-Token `context-pack`**；通过后写 `patch --repo <repo> --verified-sha <sha>`。
    - **棒 C｜测试环境部署与 L2 黑盒终验（纯验证棒，固定 `--skip-java-hook`）**：遵循 [`references/delivery-contract.md`](references/delivery-contract.md) §4 部署判据完成 `deploy_test` / `verify-rollout`（写 `patch --repo <repo> --deploy-sha <sha>`）→ 跑 0-Token `adapters.preflight_cmd` → 跑 `adapters.l2_skill`；仅当部署核验与最新 `adapters.matrix_report_cmd --require-pass`（`UNKNOWN == 0`；存在非易失 `matrix.baseline.md` 时透传 `--baseline-matrix`）全过时认定 `PASS`。
-4. **提测落账与度量同步**：**仅在**测试环境部署核验且最新 `matrix-report --require-pass` 全 PASS 后，调 `flow_feishu.py patch <deliverable_id> --status TESTING [--repo <repo> --deploy-sha <sha>] --set-test-date YYYY-MM-DD --clear-exec-blocker`（保持 `提测日期` 只写一次并保留未解除 `[上线阻塞]`），并跑 `flow_metrics.py sync <deliverable_id> --stage TESTING`（热修快车道加 `--inc-hotfix`）落入 `交付度量` 表并异步触发飞轮门控评估。重跑 L2 结果变化后再次进入 `/flow` 须同步刷新 `targets` + `blocker` + 状态（禁半写）。
+4. **提测落账与旁路度量**：**仅在**测试环境部署核验且最新 `matrix-report --require-pass` 全 PASS 后，调 `flow_feishu.py patch <deliverable_id> --status TESTING [--repo <repo> --deploy-sha <sha>] --set-test-date YYYY-MM-DD --clear-exec-blocker`（保持 `提测日期` 只写一次并保留未解 `[上线阻塞]`）；随后旁路执行 `flow_metrics.py sync <deliverable_id> --stage TESTING --best-effort`（热修加 `--inc-hotfix`，失败仅告警**禁回退或阻塞主交付**）。重跑 L2 变化后须同步刷新 `targets` + `blocker` + 状态（禁半写）。
 
 ### 2.3 四类精确停机条件
 
@@ -87,7 +87,7 @@ metadata:
 上线确认与归档收口：
 
 1. **人工确认上线与观测事实**：向用户核实生产已上线、准确上线日期及线上观测结论（默认 `GREEN`、`0` 缺陷；**严禁**凭分支合并或测试通过自动推断生产发布）。
-2. **幂等更新、度量收口与归档**：分别核验 Base 上线日期与 Wiki 父目录，仅补缺失动作——未写时调 `flow_feishu.py patch <deliverable_id> --status CLOSED --set-release-date YYYY-MM-DD`（确认无未解上线阻塞时加 `--clear-release-blocker`）；调 `flow_metrics.py sync <deliverable_id> --stage CLOSED --prod-verdict <GREEN|YELLOW|RED> --prod-defects <N>` 闭环质量账单；节点未归档时调 `flow_feishu.py archive <deliverable_id>`（按 `archive_month_format` 定位/创建 `YYYYMM` 移入）。
+2. **幂等更新、旁路度量与归档**：分别核验 Base 上线日期与 Wiki 父目录，仅补缺失动作——未写时调 `flow_feishu.py patch <deliverable_id> --status CLOSED --set-release-date YYYY-MM-DD`（无未解上线阻塞时加 `--clear-release-blocker`）；旁路调 `flow_metrics.py sync <deliverable_id> --stage CLOSED --prod-verdict <GREEN|YELLOW|RED> --prod-defects <N> --best-effort`（非阻塞）；节点未归档时调 `flow_feishu.py archive <deliverable_id>`（按 `archive_month_format` 移入 `YYYYMM`）。
 3. **明确不做的两件事**：
    - **不强删**本地 Git worktree（交 `worktree.sh land` 或人工清理，防误删未推送改动）；
    - **不自动关**生产发布观测（`adapters.release_watch_skill` 按自身周期独立结项）。

@@ -675,6 +675,7 @@ def main() -> int:
     p_syn.add_argument("--ledger", action="append", default=[], help="Extra review-loop ledger.md paths")
     p_syn.add_argument("--refresh-workflow-sha", action="store_true")
     p_syn.add_argument("--no-flywheel", action="store_true", help="Skip async post-flow flywheel check")
+    p_syn.add_argument("--best-effort", action="store_true", help="Fail-open sidecar mode: return exit 0 on sync warning so main /flow delivery is never blocked")
     p_syn.add_argument("--dry-run", action="store_true")
     p_syn.set_defaults(func=cmd_sync)
 
@@ -687,6 +688,9 @@ def main() -> int:
     try:
         return args.func(args)
     except Exception as exc:
+        if getattr(args, "best_effort", False):
+            print(json.dumps({"ok": False, "best_effort": True, "warning": str(exc)}, ensure_ascii=False))
+            return 0
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
 

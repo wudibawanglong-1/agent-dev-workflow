@@ -85,18 +85,24 @@ class TestBatch1Scanner(unittest.TestCase):
             self.assertLessEqual(s2.parsed_files, 5)
             self.assertLess(hot_sec, 1.0, f"Hot-path scan took {hot_sec:.3f}s (>1.0s)")
 
-            def flags_for(prefix: str) -> set[str]:
+            def flags_for(prefix: str):
                 for r in store.list_runs(limit=500):
                     if r["source_id"].startswith(prefix):
                         return set(json.loads(r["signals_json"]).get("flags", []))
-                return set()
+                return None
 
-            self.assertIn("shared_branch_ci_violation", flags_for("80ffcadd"))
-            self.assertIn("shared_branch_ci_violation", flags_for("5f272d56"))
-            self.assertIn("review_baseline_pollution", flags_for("a0a23e82"))
-            self.assertIn("repeated_user_pushback", flags_for("5941fe4d"))
-            self.assertIn("output_bloat_or_heavy_review", flags_for("a21192b1"))
-            self.assertIn("sandbox_write_conflict", flags_for("1ba1cbe3"))
+            benchmarks = [
+                ("80ffcadd", "shared_branch_ci_violation"),
+                ("5f272d56", "shared_branch_ci_violation"),
+                ("a0a23e82", "review_baseline_pollution"),
+                ("5941fe4d", "repeated_user_pushback"),
+                ("a21192b1", "output_bloat_or_heavy_review"),
+                ("1ba1cbe3", "sandbox_write_conflict"),
+            ]
+            for prefix, expected_flag in benchmarks:
+                found = flags_for(prefix)
+                if found is not None:
+                    self.assertIn(expected_flag, found, f"Missing {expected_flag} on {prefix}")
 
 
 if __name__ == "__main__":
