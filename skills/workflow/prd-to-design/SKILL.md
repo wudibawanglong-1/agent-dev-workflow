@@ -30,7 +30,7 @@ metadata:
 > 1. **冻结文件总线**：标准/重型支持 `swarm` 时，Phase 0 首步 `swarm(action="title")`（worker 一律 `workspace: "inherit"` 只读）。固定在 `/tmp/p2d-<id>/` 维护：`STATE.md`（≤25 行、锁 `<target-ref>@<commit>` 与飞书版本）、`prd-digest.md`、`baseline.md`、`decisions.md`、`architecture.md`、`pre-impl-hazards.md`（按需）；拍板或硬契约变更先刷新对应文件再派下游；各角色仅回 ≤15 行摘要。
 > 2. **异构直调与只读禁写盘**：`/gpt` 角色直走 `run_gpt.sh`；Phase 2 三方盲出交卷前**绝不贴留言板防锚定泄题**。所有 `--sandbox read-only` worker **严禁自行写盘**，统一通过 `run_gpt.sh --save-result <冻结文件路径>` 由外层脚本在成功非空时原子落盘。
 > 3. **全下游隔离**：`designer-agy-min` 与 `designer-agy-arch` 锁定即 `kill`；Phase 3 `impl-writer`、Phase 4 双审与 Phase 5 `spec-writer` 一律**干净新开（禁 `fork` 脏历史）**，只读冻结总线。
-> 4. **人工闸门与主权**：Phase 1（`grilling`）、Phase 3（`design-doc-impl`）、Phase 5（`design-doc-spec`）须人工触发，Phase 4 落盘后自动触发；**改业务范围、资金底线、人工责任或架构选型的简化必交用户拍板**；短命 worker 用完即 `kill`，常驻阶段间 `waiting`，结项统一 `kill`。
+> 4. **人工闸门与主权**：独立单跑时 Phase 1（`grilling`）、Phase 3（`design-doc-impl`）、Phase 5（`design-doc-spec`）须人工触发；**外层显式开启「自动串联」时（如 `/flow new`），前置条件达成即自动进入这 3 步（免手敲命令），但业务澄清回答、Phase 2 架构拍板与最终封板确认始终归用户**。Phase 4 落盘后一律自动触发；**改业务范围、资金底线、人工责任或架构选型的简化必交用户拍板**；短命 worker 用完即 `kill`，常驻阶段间 `waiting`，结项统一 `kill`。
 
 ## 轻重分级
 
@@ -46,8 +46,8 @@ metadata:
 1. **建盘与锁基线**：标准/重型首步 `swarm(action="title")`；核清 `HEAD` vs 目标 `origin/<target-branch>` vs 关联未上线分支，将 `<target-ref>@<commit>` 锁定至 `STATE.md` 与 `baseline.md` 首行（全程按该 commit 实核）；存在 `docs/arch-rules/INDEX.md` 时按需加载命中域规则。长 PRD/多文档派短命 `intake` 落 `prd-digest.md` 后即 `kill`。
 2. **现状与定档**：派 `researcher`（`/gpt` 只读，`--save-result /tmp/p2d-<id>/baseline.md`）调研核心表/接口、调用方与线上量级，首部锁 **《真实流量与风险锚点》**（日常/峰值单量与人工兜底边界），回半页现状卡并**声明档位（轻量 / 标准 / 重型分卷）**。（*拍板后全旁路/装配/版本排雷留 Phase 2→3。*）
 
-### Phase 1｜对齐业务全景与底线边界（**人工触发，禁自动调用 `grilling`**）
-1. **停下提醒**：Phase 0 完毕后提醒用户按需调用 `/grill-me`，等待触发。
+### Phase 1｜对齐业务全景与底线边界（独立默认人工触发；自动串联下自动进入 `grilling`）
+1. **入口触发**：独立单跑时 Phase 0 完毕提醒用户按需调用 `/grill-me` 并等待；开启自动串联时直接进入 `grilling` 并执行第 2 步。
 2. **双引擎澄清**：触发后后台派发 `griller-gpt`（传 `prd-digest.md` + `baseline.md`），主控当轮同步走 1 个具象角色 Before → After 全景并抛首轮边界题；`griller-gpt` 交卷后去重并将净新增盲区标 `[GPT 补充]` 并入下轮 frontier，随拍板 `--resume`。
 3. **提问纪律与冻结 `decisions.md`**：按决策依赖与用户认知负担分轮抛出 frontier，**单题只锁 1 个决策点**；可查事实外派 `researcher`；**纯文本输出问题与拍板单，严禁 `ask_question` 弹窗**。收敛后落盘 **`decisions.md`** 并输出精简 **《拍板总账》**（标 `[已明示]` / `[沿用默认推荐]` / `[待产品确认]`）；用户修正总账后须刷新并等确认再进 Phase 2，确认后按授权回写 PRD 末章。
 
@@ -68,8 +68,8 @@ metadata:
    - **门禁 C（删检、存量处置与放大核查）**：新增资产须证既有结构不可替代，删改字段/语义须反查下游读方与告警；**存量同域处置**：主干已有同功能/同域代码时，须在 `impl.md §2` 显式写明 `权威路径 / 原地演进 / 待删旧代码`，严禁双轨叠加；**批量/同步放大**：核查批处理与同步路径基数，禁止隐藏逐项 N+1 DB/RPC 往返。
 4. **冻结 `architecture.md` + 定向排雷**：拍板后落盘 `architecture.md`（同步刷新 `decisions.md` / `STATE.md`）。凡动老表/老索引、新建 App/共享依赖或关键中间件保障，进 Phase 3 前必派 `researcher`（`--save-result /tmp/p2d-<id>/pre-impl-hazards.md`）对照 `design-doc-impl/references/high-risk-checks.md` 排雷（推翻选型先回用户微调）。
 
-### Phase 3｜SSOT 纯契约实施方案（**人工触发，禁自动调用 `design-doc-impl`**）
-1. **停下提醒**：Phase 2 完毕提醒用户按需调用 `/design-doc-impl <目标文档链接>`（重型分卷逐卷触发）。
+### Phase 3｜SSOT 纯契约实施方案（独立默认人工触发；自动串联下自动进入 `design-doc-impl`）
+1. **入口触发**：独立单跑时 Phase 2 完毕提醒用户按需调用 `/design-doc-impl <目标文档链接>` 并等待（重型分卷逐卷触发）；开启自动串联时（拍板与定向排雷完成后）直接执行第 2 步。
 2. **干净隔离执行**：Swarm **干净新开 `impl-writer`（禁 `fork`）**，仅喂冻结总线（`prd-digest.md` + `baseline.md` + `pre-impl-hazards.md` + `decisions.md` + `architecture.md`），按 5 块纯契约框架落 `impl.md`（消解 `pre-impl-hazards.md`、≤25–35 KB、跳过内置复核），写飞书回读，回 ≤15 行摘要并 `waiting`（阻塞编码未核实项标 `待拍板`）。
 
 ### Phase 4｜异构双审、分类路由、复杂度熔断与封板（**实施稿落盘后自动触发**）
@@ -88,7 +88,7 @@ metadata:
    - **复审纪律**：凡改稿动了硬契约（表/索引、状态机、锁/事务、装配、RPC/MQ 签名或重资产），复审范围、人数与是否新开按风险定（`reviewer-gpt` 保持 `--effort high`，禁 `--resume low`），传上轮 `review-*.md` + 裁决 + diff；纯文案微调可 `--resume` 速核。主核闭合与无新 P0/高危 P1（漏网真 P0 仍须报，禁发散 P2）。
    - **封板红线**：`未关闭 P0/高危 P1 == 0` 且 `阻塞编码未决项 == 0` 且 `decisions.md 全覆盖` 且 `最新硬契约已复验`。反复出现新根因或迟迟不收敛时停下上报用户决断，绝不带病放行。
 
-### Phase 5｜下游评审稿与结项清场（**人工触发，禁自动调用 `design-doc-spec`**）
-1. **停下提醒**：Phase 4 达封板红线后提醒用户按需调用 `/design-doc-spec <目标评审稿链接>`（或直接回复“结项”进编码交接）。
+### Phase 5｜下游评审稿与结项清场（独立默认人工触发；自动串联下自动进入 `design-doc-spec`）
+1. **入口触发**：独立单跑时 Phase 4 达封板红线后提醒用户按需调用 `/design-doc-spec <目标评审稿链接>`（或直接回复“结项”）；开启自动串联时直接进入 `design-doc-spec` 生成评审稿，完成后停等用户确认封板/开交付窗。
 2. **干净外派与联动**：干净新开 `spec-writer`（严禁 `fork`），传封板 SSOT（含最新 `revision_id`）+ PRD + 目标链接 + 评审重点，交付并保留 `.excalidraw.json` 至 `/tmp/p2d-<id>/diagrams/`。打磨期仅改措辞/配图直接 `@spec-writer`；**若改已封板硬契约，先同步刷新 `decisions.md` 与 SSOT（`@impl-writer`）并极窄复验，再刷新评审稿**。
 3. **结项交付**：输出可直粘 `/orchestrator` 的编码交接摘要（实施稿链接与 `revision_id`、锁定 commit、核心范围与分卷顺序；`/flow new` 托管下需自动开窗时复用 `~/.agents/skills/flow/scripts/handoff_window.py`）；用户确认结项后一次性 `kill` 全部常驻 worker 并按需清理 `/tmp/p2d-<id>/`。

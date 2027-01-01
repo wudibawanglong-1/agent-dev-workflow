@@ -26,7 +26,7 @@ metadata:
 
 1. **读取配置与幂等定位**：读 `${FLOW_CONFIG:-~/.config/agent-flow/feishu.json}`（不存在回退 `~/.config/agent-req/feishu.json`）。未传 `deliverable_id` 时从 PRD/主题生成简短稳定 ID（如 `<req_id>` 或 `<req_id>-part-a`）。先在 Base 按 `deliverable_id` 查询并在 `active_folder_node_token`（`活跃需求`）下匹配子节点：**若已存在且已离开 `DESIGN`（如 `DELIVERING`/`TESTING`/`CLOSED`），仅返回当前真实阶段与下一动作，严禁回退状态或覆盖 `blocker`**；仅明确要求重设计时重开。
 2. **初始化节点与台账**：不存在时调 `flow_feishu.py init <deliverable_id> --req-id <req_id> --title "<title>"`（幂等在 `活跃需求` 下建 Wiki 目录节点并写 `DESIGN` 台账行）。
-3. **原地交接设计**：直接在当前窗口进入 `prd-to-design`（**零嵌套、不开额外套壳层**），由其自行维护只读摸底、澄清、双审与封板流程。
+3. **原地交接设计（自动串联）**：直接在当前窗口进入 `prd-to-design` 并显式开启**自动串联**（前置条件达成即自动触发 `grilling`、`design-doc-impl` 与 `design-doc-spec`，不再停等手敲命令；**业务澄清回答、Phase 2 架构拍板与最终封板确认仍归用户**），由其自行维护只读摸底、澄清、双审与评审稿流程。
 4. **封板落账与可选自动开交付窗**：用户确认设计封板后，核验 `技术实施方案`（及可选 `技术评审稿`）位于 `workspace_url` 下，读取当前 `revision_id`，调 `flow_feishu.py patch <deliverable_id> --impl-ref "<impl_url> @rev:<revision_id>" --status READY --clear-exec-blocker`，并输出交接指令：
    ```text
    /flow deliver <deliverable_id>
