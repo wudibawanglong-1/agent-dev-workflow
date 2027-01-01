@@ -229,6 +229,7 @@ end_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
 
 python3 - "$out_dir" "$rc" "$model" "$mode" "$run_cwd" "$worktree_dir" "$worktree_branch" "$worktree_base_sha" "$skip_hook" "$start_ts" "$end_ts" "$conversation_id" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
