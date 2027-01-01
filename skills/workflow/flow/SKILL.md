@@ -31,7 +31,7 @@ metadata:
    ```text
    /flow deliver <deliverable_id>
    ```
-   若明确要求「封板并开窗交付」，调 `python3 ~/.agents/skills/flow/scripts/handoff_window.py <deliverable_id> --title "<需求短名>"`（自动创建 `<需求短名>-orch`、继承项目、锁模型且幂等防重；仅说「封板」时不擅开写，返回非 0 时退回手动指令）。
+   若明确要求「封板并开窗交付」，调 `python3 ~/.agents/skills/flow/scripts/handoff_window.py <deliverable_id> --title "<需求短名>"`（自动创建 `orch-<需求短名>`、继承项目、锁模型且幂等防重；仅说「封板」时不擅开写，返回非 0 时退回手动指令）。
 
 ---
 

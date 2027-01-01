@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open or reuse a dedicated Antigravity delivery window (<title>-orch).
+"""Open or reuse a dedicated Antigravity delivery window (orch-<title>).
 
 Uses the local ConversationService HTTP+JSON API with zero prompt bloat:
 - Idempotently checks existing conversations tagged ["flow-deliver", deliverable_id].
@@ -38,17 +38,19 @@ def _call(addr: str, token: str, method: str, payload: dict[str, Any]) -> dict[s
 
 def _build_title(deliverable_id: str, raw_title: str | None) -> str:
     base = (raw_title or deliverable_id).strip()
-    if base.endswith("-orch"):
+    if base.startswith("orch-"):
         return base
-    return f"{base}-orch"
+    if base.endswith("-orch"):
+        base = base[:-5].rstrip("- ")
+    return f"orch-{base}"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Open or reuse an Antigravity delivery window named <title>-orch"
+        description="Open or reuse an Antigravity delivery window named orch-<title>"
     )
     parser.add_argument("deliverable_id", help="Stable deliverable ID")
-    parser.add_argument("--title", default=None, help="Display prefix (suffix -orch added automatically)")
+    parser.add_argument("--title", default=None, help="Display name (prefix orch- added automatically)")
     parser.add_argument(
         "--model",
         default=os.environ.get("FLOW_HANDOFF_MODEL") or "gemini-4-neon-high",
