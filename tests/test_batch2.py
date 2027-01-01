@@ -48,6 +48,36 @@ class TestBatch2EvaluatorAndNotify(unittest.TestCase):
         self.assertFalse(arr_of_obj.ok)
         self.assertEqual(arr_of_obj.failure_kind, "schema_error")
 
+        # Valid raw JSON proposal whose edits[].replace embeds fenced bash and fenced {} blocks MUST parse outer proposal
+        embedded_fence_payload = json.dumps({
+            "decision": "propose",
+            "target": "flow",
+            "root_cause": "doc_fence_example",
+            "fix_layer": "L4",
+            "confidence": "high",
+            "hypothesis": "preserve fenced examples in SKILL.md",
+            "counter_risk": "none",
+            "primary_metric": "m1",
+            "guardrail_metric": "m2",
+            "summary": "update SKILL.md with fenced bash and json blocks",
+            "edits": [{
+                "path": "skills/workflow/flow/SKILL.md",
+                "find": "old",
+                "replace": "```bash\necho ok\n```\n\n```json\n{}\n```",
+            }],
+            "new_files": [],
+        }, ensure_ascii=False)
+        ev_emb = parse_eval_json(embedded_fence_payload)
+        self.assertTrue(ev_emb.ok, ev_emb.raw_error)
+        self.assertEqual(ev_emb.decision, "propose")
+        self.assertEqual(ev_emb.target, "flow")
+        self.assertIn("```json\n{}\n```", ev_emb.edits[0]["replace"])
+
+        ev_emb_fenced = parse_eval_json(f"```json\n{embedded_fence_payload}\n```")
+        self.assertTrue(ev_emb_fenced.ok, ev_emb_fenced.raw_error)
+        self.assertEqual(ev_emb_fenced.decision, "propose")
+        self.assertEqual(ev_emb_fenced.target, "flow")
+
     def test_isolated_codex_env_redirects_all_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
