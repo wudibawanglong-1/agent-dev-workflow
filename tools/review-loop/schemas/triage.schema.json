@@ -15,6 +15,7 @@
         "additionalProperties": false,
         "required": [
           "id",
+          "finding_ids",
           "sources",
           "file",
           "line",
@@ -29,6 +30,11 @@
           "id": {
             "type": "string",
             "description": "Decision ID, e.g. T1-1"
+          },
+          "finding_ids": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Original reviewer finding IDs merged/covered by this decision (every input finding ID must be covered)"
           },
           "sources": {
             "type": "array",

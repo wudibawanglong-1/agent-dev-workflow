@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import concurrent.futures
 import datetime as dt
 import json
 import os
+import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -469,11 +472,28 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def install_signal_handlers(adapters_mod: Any) -> None:
+    """Ensure external SIGTERM/SIGINT cleanly terminates all active child process groups."""
+    atexit.register(adapters_mod.terminate_all_active_pgrps, 1.0)
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        try:
+            adapters_mod.terminate_all_active_pgrps(grace_sec=2.0)
+        finally:
+            os._exit(128 + signum)
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+
+
 def main() -> int:
     # Lazy local import so tool works via symlink from anywhere
     sys.path.insert(0, str(TOOL_DIR))
     import adapters  # noqa: E402
     import chunking  # noqa: E402
+
+    install_signal_handlers(adapters)
 
     args = parse_args()
     if args.max_rounds < 1:
@@ -550,7 +570,7 @@ def main() -> int:
         reviewable_paths = {
             p
             for fc in all_init_changes
-            if not chunking.should_exclude(fc.path, fc.is_binary, extra_excludes)
+            if not (fc.is_binary or all(chunking.should_exclude(ep, False, extra_excludes) for ep in fc.git_paths))
             and (args.include_tests or not fc.is_test)
             for p in (fc.path, *fc.git_paths)
         }
@@ -567,10 +587,11 @@ def main() -> int:
             )
             return 2
 
-    run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_id = f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{secrets.token_hex(3)}"
     if args.keep_logs:
-        run_dir = git_dir / "review-loop" / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
+        logs_root = git_dir / "review-loop"
+        logs_root.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=str(logs_root)))
     else:
         run_dir = Path(tempfile.mkdtemp(prefix=f"review-loop-{run_id}-"))
 
@@ -671,10 +692,13 @@ def _execute_loop(
         rounds_run = round_num
         log(f"================ Round {round_num}/{args.max_rounds} ================")
 
-        chunks, skipped_noise, skipped_tests = chunking.build_diff_chunks(
+        chunks_dir = run_dir / f"round-{round_num}-chunks"
+        chunks, skipped_noise, skipped_tests = chunking.stream_diff_chunks_to_dir(
             repo_dir=repo_dir,
             from_ref=prev_round_tree,
             to_ref=current_tree,
+            out_dir=chunks_dir,
+            prefix=f"round-{round_num}-chunk",
             max_lines=args.chunk_max_lines,
             max_chars=args.chunk_max_chars,
             extra_excludes=tuple(args.exclude),
@@ -748,7 +772,7 @@ def _execute_loop(
                 f"{map_text}\n"
             )
 
-        # Spill rendered prompts to disk and release chunk diff strings immediately to bound peak RAM.
+        # Spill rendered prompts to disk one chunk at a time directly from streamed diff files.
         chunk_prompt_paths: dict[int, Path] = {}
         for ch in chunks:
             if total_chunks > 1:
@@ -768,6 +792,11 @@ def _execute_loop(
                 else ""
             )
             scope_note = f"本片变更统计（{len(ch.files)} 个文件，+{ch.added}/-{ch.deleted} 行）：{trunc_note}\n```\n{ch.stat}\n```"
+            diff_content = (
+                ch.diff_file.read_text(encoding="utf-8")
+                if ch.diff_file is not None and ch.diff_file.exists()
+                else ch.diff_text
+            )
             prompt_text = render_template(
                 PROMPTS_DIR / "reviewer.md",
                 {
@@ -775,14 +804,16 @@ def _execute_loop(
                     "ROUND_SPECIFIC_RULES": base_round_rules + shard_rules + spec_section + extra_rules_text,
                     "LEDGER_JSON": json.dumps(ledger, ensure_ascii=False, indent=2),
                     "DIFF_SCOPE_NOTE": scope_note,
-                    "DIFF_CONTENT": ch.diff_text,
+                    "DIFF_CONTENT": diff_content,
                 },
             )
             prompt_file = run_dir / f"round-{round_num}-chunk-{ch.index}-prompt.md"
             prompt_file.write_text(prompt_text, encoding="utf-8")
             chunk_prompt_paths[ch.index] = prompt_file
             ch.diff_text = ""
-            del prompt_text
+            if ch.diff_file is not None and not args.keep_logs:
+                ch.diff_file.unlink(missing_ok=True)
+            del diff_content, prompt_text
 
         # Step 1: Parallel read-only dual review (with sharding for large diffs)
         if total_chunks > 1:
@@ -823,6 +854,7 @@ def _execute_loop(
                     args.timeout,
                 )
 
+        seen_finding_ids: set[str] = set()
         max_pool = max(1, len(reviewers) * min(args.chunk_workers, total_chunks))
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_pool) as pool:
             future_map = {
@@ -831,8 +863,9 @@ def _execute_loop(
                 for rv in reviewers
             }
 
-            for fut in concurrent.futures.as_completed(future_map):
-                rv, ch = future_map[fut]
+            for fut in concurrent.futures.as_completed(list(future_map)):
+                # Pop immediately so completed Future objects (and raw subprocess outputs) are freed right away.
+                rv, ch = future_map.pop(fut)
                 res = fut.result()
                 tag = f"{rv} [{ch.index}/{total_chunks}]" if total_chunks > 1 else rv
                 if res.ok and res.data is not None:
@@ -840,10 +873,15 @@ def _execute_loop(
                     per_rv_success_chunks[rv] += 1
                     chunk_covered[ch.index] += 1
                     per_rv_summaries[rv].append(res.data.get("summary", ""))
-                    for item in raw_findings:
+                    for idx_f, item in enumerate(raw_findings, 1):
                         enriched = dict(item)
-                        if total_chunks > 1:
-                            enriched["id"] = f"C{ch.index}-{enriched.get('id', 'F')}"
+                        base_fid = str(enriched.get("id") or f"F{idx_f}").strip()
+                        prefix = f"{rv}-C{ch.index}-" if total_chunks > 1 else f"{rv}-"
+                        cand_fid = f"{prefix}{base_fid}"
+                        if cand_fid in seen_finding_ids:
+                            cand_fid = f"{cand_fid}-{idx_f}"
+                        seen_finding_ids.add(cand_fid)
+                        enriched["id"] = cand_fid
                         per_rv_findings[rv].append(enriched)
                     log(
                         f"  ✓ {tag} 完成 ({res.duration_sec:.1f}s) — 发现 {len(raw_findings)} 条"
@@ -862,6 +900,7 @@ def _execute_loop(
                         f"ERROR: {res.error}\n\nSTDOUT:\n{res.raw_stdout}\n\nSTDERR:\n{res.raw_stderr}",
                         encoding="utf-8",
                     )
+                del res, fut
 
         reviewer_outputs: dict[str, Any] = {}
         for rv in reviewers:
@@ -966,6 +1005,30 @@ def _execute_loop(
             exit_code = 1
             break
 
+        # Enforce 100% coverage of every original reviewer finding ID (supports many-to-one dedup).
+        expected_finding_ids = {
+            str(f["id"]).strip()
+            for v in reviewer_outputs.values()
+            for f in v.get("findings", [])
+            if isinstance(f, dict) and f.get("id")
+        }
+        covered_finding_ids: set[str] = set()
+        for d in decisions:
+            fids = d.get("finding_ids")
+            if isinstance(fids, list):
+                for fid in fids:
+                    if isinstance(fid, str) and fid.strip():
+                        covered_finding_ids.add(fid.strip())
+        missing_finding_ids = sorted(expected_finding_ids - covered_finding_ids)
+        if missing_finding_ids:
+            stop_reason = (
+                f"BLOCKED: Round {round_num} Triage 漏裁以下原始评审条目（finding_ids 未覆盖）: "
+                + ", ".join(missing_finding_ids[:20])
+            )
+            log(stop_reason)
+            exit_code = 1
+            break
+
         to_fix = [d for d in decisions if d.get("verdict") in ("FIX", "SIMPLIFY")]
         wont_fix = [d for d in decisions if d.get("verdict") == "WONT_FIX"]
         ask_human = [d for d in decisions if d.get("verdict") == "ASK_HUMAN"]
@@ -1009,11 +1072,6 @@ def _execute_loop(
             exit_code = 1
             break
 
-        # Step 3: Gemini 4 Fixer (with hot-session resume on check-cmd retries + scoped Java Hook)
-        log(f"Step 3: 启动 Gemini 4 ({args.agy_model}) 修复 {len(to_fix)} 条已批准项...")
-        pre_fix_tree = snapshot_worktree_tree(repo_dir, git_dir)
-        do_not_touch = ledger["wont_fix"] + ledger["ask_human"]
-
         def _normalize_hook_path(raw: str) -> str:
             p = raw.strip().split("#", 1)[0]
             if ":" in p and not p.startswith("/"):
@@ -1022,6 +1080,30 @@ def _execute_loop(
             if p.startswith(("a/", "b/")) and not (repo_dir / p).exists():
                 p = p[2:]
             return p
+
+        # Fail closed BEFORE calling Fixer if any FIX/SIMPLIFY decision has an empty target file path.
+        empty_file_items = [
+            d for d in to_fix if not _normalize_hook_path(str(d.get("file") or ""))
+        ]
+        if empty_file_items:
+            for item in empty_file_items:
+                ledger["unclosed_fixes"].append(
+                    {
+                        **item,
+                        "round": round_num,
+                        "unclosed_reason": "FIX/SIMPLIFY 决策缺少有效的目标文件路径",
+                    }
+                )
+            ids_str = ", ".join(str(d.get("id", "?")) for d in empty_file_items)
+            stop_reason = f"BLOCKED: Round {round_num} 存在缺少目标文件路径的修复决策（{ids_str}），拒绝执行模糊修复"
+            log(stop_reason)
+            exit_code = 1
+            break
+
+        # Step 3: Gemini 4 Fixer (with hot-session resume on check-cmd retries + scoped Java Hook)
+        log(f"Step 3: 启动 Gemini 4 ({args.agy_model}) 修复 {len(to_fix)} 条已批准项...")
+        pre_fix_tree = snapshot_worktree_tree(repo_dir, git_dir)
+        do_not_touch = ledger["wont_fix"] + ledger["ask_human"]
 
         hook_files_set = {
             norm for d in to_fix if d.get("file") for norm in (_normalize_hook_path(str(d["file"])),) if norm
@@ -1121,14 +1203,14 @@ def _execute_loop(
         untouched_items: list[str] = []
         if fix_succeeded and has_delta:
             for item in to_fix:
-                norm_target = _normalize_hook_path(str(item.get("file", "")))
-                if norm_target and norm_target not in changed_files_set:
-                    untouched_items.append(f"{item.get('id', '?')}({norm_target})")
+                norm_target = _normalize_hook_path(str(item.get("file") or ""))
+                if not norm_target or norm_target not in changed_files_set:
+                    untouched_items.append(f"{item.get('id', '?')}({norm_target or '<empty>'})")
                     ledger["unclosed_fixes"].append(
                         {
                             **item,
                             "round": round_num,
-                            "unclosed_reason": f"目标文件 {norm_target} 未被 Fixer 改动",
+                            "unclosed_reason": f"目标文件 {norm_target or '<empty>'} 未被 Fixer 改动",
                         }
                     )
                 else:

@@ -5,7 +5,7 @@
 ## 核心裁决规则
 
 ### 1. 去重与双审共识
-- 将不同 Reviewer 指向同一根因的条目合并为一条决策，并在 `sources` 中列出所有提出者（例如 `["codex", "gemini"]`）。
+- 将不同 Reviewer 指向同一根因的条目合并为一条决策，并在 `sources` 中列出所有提出者（例如 `["codex", "gemini"]`），同时在 `finding_ids` 中列出该决策覆盖的全部原始 finding `id`（必须 **100% 覆盖** 输入中所有 finding `id`，不得遗漏任何一条）。
 - **双模型共识**（`sources` 包含多个 reviewer）：优先核实，通常为高置信度真问题。
 - **单模型独报**（尤其是 `crash_resilience`、`extreme_rare` 或 `P2`）：必须更严格地查源码上下文验证其真实性与收益。
 

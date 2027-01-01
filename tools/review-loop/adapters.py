@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,10 @@ from typing import Any
 
 OK_AGY_STATUSES = frozenset({"OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "DONE"})
 BAD_AGY_STATUSES = frozenset({"ERROR", "FAILED", "FAIL", "TIMEOUT", "CANCELLED", "CANCELED"})
+MAX_DIAGNOSTIC_CHARS = 65_536
+
+_ACTIVE_PGRPS_LOCK = threading.Lock()
+_ACTIVE_PGRPS: dict[int, subprocess.Popen[str]] = {}
 
 
 @dataclass
@@ -59,6 +64,48 @@ def _terminate_pgrp(proc: subprocess.Popen[str], pgid: int, grace_sec: float = 5
         pass
 
 
+def _clip_diag(text: str, limit: int = MAX_DIAGNOSTIC_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return text[:half] + "\n... [DIAGNOSTIC OUTPUT CLIPPED] ...\n" + text[-half:]
+
+
+def terminate_all_active_pgrps(grace_sec: float = 2.0) -> None:
+    """Terminate all active subprocess groups registered by adapters (used on SIGTERM/SIGINT/atexit)."""
+    with _ACTIVE_PGRPS_LOCK:
+        active = list(_ACTIVE_PGRPS.items())
+    if not active:
+        return
+    for pgid, _proc in active:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pass
+    deadline = time.monotonic() + max(0.0, grace_sec)
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None and not _pgrp_alive(pgid) for pgid, proc in active):
+            break
+        time.sleep(0.05)
+    for pgid, proc in active:
+        if _pgrp_alive(pgid) or proc.poll() is None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                pass
+    for pgid, proc in active:
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        with _ACTIVE_PGRPS_LOCK:
+            _ACTIVE_PGRPS.pop(pgid, None)
+
+
 def run_subprocess_in_pgrp(
     cmd: list[str] | str,
     *,
@@ -82,6 +129,8 @@ def run_subprocess_in_pgrp(
         start_new_session=True,
     )
     pgid = proc.pid
+    with _ACTIVE_PGRPS_LOCK:
+        _ACTIVE_PGRPS[pgid] = proc
     try:
         stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
         return subprocess.CompletedProcess(
@@ -103,6 +152,8 @@ def run_subprocess_in_pgrp(
     finally:
         if proc.poll() is None or _pgrp_alive(pgid):
             _terminate_pgrp(proc, pgid, grace_sec=min(grace_sec, 1.0))
+        with _ACTIVE_PGRPS_LOCK:
+            _ACTIVE_PGRPS.pop(pgid, None)
 
 
 def _validate_value(val: Any, schema: dict[str, Any], path: str = "$") -> str | None:
@@ -154,41 +205,117 @@ def _validate_value(val: Any, schema: dict[str, Any], path: str = "$") -> str | 
 
 def validate_against_schema(data: Any, schema_path: Path) -> str | None:
     if not schema_path.is_file():
-        return None
+        return f"schema file missing: {schema_path}"
     try:
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         return f"schema load error: {exc}"
-    if not isinstance(schema, dict) or not schema:
-        return None
+    if not isinstance(schema, dict) or not schema or "type" not in schema:
+        return f"schema is empty or missing root 'type': {schema_path}"
     return _validate_value(data, schema, "$")
 
 
-def _check_agy_envelope_error(raw_stdout: str) -> str | None:
-    """Inspect outer AGY JSON/stream-json envelope for terminal failure status or error field."""
-    outer = _try_parse_json(raw_stdout)
-    if not isinstance(outer, dict):
-        return None
-    env_obj = outer
-    if outer.get("event") == "result":
-        res_payload = outer.get("result")
-        if not isinstance(res_payload, dict) or len(res_payload) == 0:
-            return "agy 返回空 result 终态"
-        env_obj = res_payload
+def _parse_agy_terminal_envelope(raw_stdout: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse and validate the authoritative AGY terminal JSON/stream-json envelope ONCE.
+    Returns (validated_terminal_dict, error_message).
+    Never extracts payload from non-terminal stream events (init/step_update) or error envelopes."""
+    stripped = raw_stdout.strip()
+    if not stripped:
+        return None, "agy 输出为空"
 
-    if "status" in env_obj:
-        raw_status = str(env_obj.get("status") or "").strip()
-        upper = raw_status.upper()
-        if not upper or upper in BAD_AGY_STATUSES or upper not in OK_AGY_STATUSES:
-            err_detail = str(env_obj.get("error") or "").strip()
-            return f"agy 返回非成功终态 status={raw_status or '<empty>'}" + (
-                f": {err_detail}" if err_detail else ""
-            )
+    # 1. Detect NDJSON stream-json mode first: if any event object is present, ONLY event=="result" is valid.
+    saw_stream_event = False
+    stream_result: dict[str, Any] | None = None
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("event") in ("init", "step_update", "result"):
+            saw_stream_event = True
+            if obj.get("event") == "result":
+                res_obj = obj.get("result")
+                if isinstance(res_obj, dict):
+                    stream_result = res_obj
+                else:
+                    stream_result = {}
 
-    err_field = env_obj.get("error")
+    if saw_stream_event:
+        if not isinstance(stream_result, dict) or len(stream_result) == 0:
+            return None, "agy stream-json 缺少有效 result 终态"
+        terminal = stream_result
+    else:
+        # 2. Standard --output-format json mode: parse whole output or decode top-level JSON objects
+        #    (handles leading warning lines before a pretty-printed JSON envelope).
+        terminal = None
+        try:
+            whole = json.loads(stripped)
+            if isinstance(whole, dict):
+                terminal = whole
+        except json.JSONDecodeError:
+            decoder = json.JSONDecoder()
+            idx = 0
+            decoded_dicts: list[dict[str, Any]] = []
+            while idx < len(stripped):
+                brace = stripped.find("{", idx)
+                if brace == -1:
+                    break
+                try:
+                    obj, end = decoder.raw_decode(stripped, brace)
+                    if isinstance(obj, dict):
+                        decoded_dicts.append(obj)
+                    idx = max(end, brace + 1)
+                except json.JSONDecodeError:
+                    idx = brace + 1
+            if decoded_dicts:
+                # Fail closed if any top-level envelope reported an error/bad status
+                for d in decoded_dicts:
+                    if "status" in d:
+                        st_u = str(d.get("status") or "").strip().upper()
+                        if st_u in BAD_AGY_STATUSES:
+                            return d, f"agy 返回非成功终态 status={d.get('status')}: {d.get('error') or ''}".strip(": ")
+                    if d.get("error") is not None and str(d.get("error")).strip():
+                        return d, f"agy 返回错误: {str(d.get('error')).strip()}"
+                terminal = decoded_dicts[-1]
+
+        if not isinstance(terminal, dict) or len(terminal) == 0:
+            return None, "agy 输出中未找到有效的非空 JSON 终态信封"
+
+    # 3. Strictly require explicit terminal status in OK_AGY_STATUSES and no error field.
+    raw_status = str(terminal.get("status") or "").strip()
+    upper = raw_status.upper()
+    if not raw_status:
+        return terminal, "agy 终态缺少 status 字段"
+    if upper in BAD_AGY_STATUSES or upper not in OK_AGY_STATUSES:
+        err_detail = str(terminal.get("error") or "").strip()
+        return terminal, f"agy 返回非成功终态 status={raw_status}" + (
+            f": {err_detail}" if err_detail else ""
+        )
+
+    err_field = terminal.get("error")
     if err_field is not None and str(err_field).strip():
-        return f"agy 返回错误: {str(err_field).strip()}"
+        return terminal, f"agy 返回错误: {str(err_field).strip()}"
 
+    return terminal, None
+
+
+def _extract_from_validated_terminal(
+    terminal: dict[str, Any], required_keys: tuple[str, ...]
+) -> dict[str, Any] | None:
+    """Extract structured JSON strictly from validated terminal payload fields (never raw stdout)."""
+    for field in ("structured_output", "response", "final_response", "output"):
+        if field not in terminal:
+            continue
+        val = terminal[field]
+        if isinstance(val, dict) and all(k in val for k in required_keys):
+            return val
+        if isinstance(val, str) and val.strip():
+            extracted = extract_structured_json(val, required_keys)
+            if extracted is not None:
+                return extracted
     return None
 
 
@@ -386,24 +513,39 @@ def run_codex_review(
                 provider="codex",
                 ok=False,
                 data=None,
-                raw_stdout=file_content or proc.stdout,
-                raw_stderr=proc.stderr,
+                raw_stdout=_clip_diag(file_content or proc.stdout),
+                raw_stderr=_clip_diag(proc.stderr),
                 duration_sec=duration,
                 error=f"codex exec 退出码 {proc.returncode}: {proc.stderr.strip()[:400]}",
             )
 
-        data = extract_structured_json(file_content, ("summary", "findings"))
-        if data is None:
-            data = extract_structured_json(proc.stdout, ("summary", "findings"))
+        if not file_content.strip():
+            return AgentResult(
+                provider="codex",
+                ok=False,
+                data=None,
+                raw_stdout=_clip_diag(proc.stdout),
+                raw_stderr=_clip_diag(proc.stderr),
+                duration_sec=duration,
+                error="codex 未生成最终结果文件 (-o 输出为空)",
+            )
+
+        # Parse strictly from the authoritative -o output file (never fall back to stdout).
+        parsed_file = _try_parse_json(file_content)
+        data = (
+            parsed_file
+            if isinstance(parsed_file, dict) and all(k in parsed_file for k in ("summary", "findings"))
+            else None
+        )
         if data is None:
             return AgentResult(
                 provider="codex",
                 ok=False,
                 data=None,
-                raw_stdout=file_content or proc.stdout,
-                raw_stderr=proc.stderr,
+                raw_stdout=_clip_diag(file_content),
+                raw_stderr=_clip_diag(proc.stderr),
                 duration_sec=duration,
-                error="无法从 codex 输出中解析符合 Schema 的 JSON",
+                error="无法从 codex -o 输出文件中解析符合 Schema 的 JSON",
             )
         schema_err = validate_against_schema(data, schema_path)
         if schema_err:
@@ -411,8 +553,8 @@ def run_codex_review(
                 provider="codex",
                 ok=False,
                 data=None,
-                raw_stdout=file_content or proc.stdout,
-                raw_stderr=proc.stderr,
+                raw_stdout=_clip_diag(file_content),
+                raw_stderr=_clip_diag(proc.stderr),
                 duration_sec=duration,
                 error=f"codex 输出不符合 Schema: {schema_err}",
             )
@@ -420,8 +562,8 @@ def run_codex_review(
             provider="codex",
             ok=True,
             data=data,
-            raw_stdout=file_content or proc.stdout,
-            raw_stderr=proc.stderr,
+            raw_stdout="",
+            raw_stderr="",
             duration_sec=duration,
         )
     except subprocess.TimeoutExpired:
@@ -497,41 +639,40 @@ def run_agy_structured(
             timeout=timeout_sec + 30,
         )
         duration = time.monotonic() - start
+        terminal, env_err = _parse_agy_terminal_envelope(proc.stdout)
         if proc.returncode != 0:
-            env_err = _check_agy_envelope_error(proc.stdout)
             detail = env_err or proc.stderr.strip()[:400] or f"退出码 {proc.returncode}"
             return AgentResult(
                 provider=role_name,
                 ok=False,
                 data=None,
-                raw_stdout=proc.stdout,
-                raw_stderr=proc.stderr,
+                raw_stdout=_clip_diag(proc.stdout),
+                raw_stderr=_clip_diag(proc.stderr),
                 duration_sec=duration,
                 error=f"agy 退出码 {proc.returncode}: {detail}",
             )
 
-        env_err = _check_agy_envelope_error(proc.stdout)
-        if env_err:
+        if env_err or terminal is None:
             return AgentResult(
                 provider=role_name,
                 ok=False,
                 data=None,
-                raw_stdout=proc.stdout,
-                raw_stderr=proc.stderr,
+                raw_stdout=_clip_diag(proc.stdout),
+                raw_stderr=_clip_diag(proc.stderr),
                 duration_sec=duration,
-                error=env_err,
+                error=env_err or "agy 终态信封校验失败",
             )
 
-        data = extract_structured_json(proc.stdout, required_keys)
+        data = _extract_from_validated_terminal(terminal, required_keys)
         if data is None:
             return AgentResult(
                 provider=role_name,
                 ok=False,
                 data=None,
-                raw_stdout=proc.stdout,
-                raw_stderr=proc.stderr,
+                raw_stdout=_clip_diag(proc.stdout),
+                raw_stderr=_clip_diag(proc.stderr),
                 duration_sec=duration,
-                error="无法从 agy 输出中解析符合 Schema 的 JSON",
+                error="无法从 agy 终态响应中解析符合 Schema 的 JSON",
             )
         schema_err = validate_against_schema(data, schema_path)
         if schema_err:
@@ -539,8 +680,8 @@ def run_agy_structured(
                 provider=role_name,
                 ok=False,
                 data=None,
-                raw_stdout=proc.stdout,
-                raw_stderr=proc.stderr,
+                raw_stdout=_clip_diag(proc.stdout),
+                raw_stderr=_clip_diag(proc.stderr),
                 duration_sec=duration,
                 error=f"agy ({role_name}) 输出不符合 Schema: {schema_err}",
             )
@@ -548,8 +689,8 @@ def run_agy_structured(
             provider=role_name,
             ok=True,
             data=data,
-            raw_stdout=proc.stdout,
-            raw_stderr=proc.stderr,
+            raw_stdout="",
+            raw_stderr="",
             duration_sec=duration,
         )
     except subprocess.TimeoutExpired:
@@ -614,34 +755,44 @@ def run_agy_fixer(
             timeout=timeout_sec + 30,
         )
         duration = time.monotonic() - start
-        envelope = extract_structured_json(proc.stdout, ("status",)) or _try_parse_json(proc.stdout)
+        terminal, env_error = _parse_agy_terminal_envelope(proc.stdout)
         returned_cid = conversation_id
-        response_text = proc.stdout.strip()
-        env_error = _check_agy_envelope_error(proc.stdout)
-        if isinstance(envelope, dict):
-            if envelope.get("conversation_id"):
-                returned_cid = str(envelope["conversation_id"])
-            if isinstance(envelope.get("response"), str):
-                response_text = envelope["response"].strip()
+        response_text = ""
+        if isinstance(terminal, dict):
+            if terminal.get("conversation_id"):
+                returned_cid = str(terminal["conversation_id"])
+            if isinstance(terminal.get("response"), str):
+                response_text = terminal["response"].strip()
 
-        if proc.returncode != 0 or env_error:
+        if proc.returncode != 0 or env_error or terminal is None:
             err_msg = env_error or proc.stderr.strip()[:400] or f"退出码 {proc.returncode}"
             return AgentResult(
                 provider="gemini-fixer",
                 ok=False,
                 data=None,
-                raw_stdout=proc.stdout,
-                raw_stderr=proc.stderr,
+                raw_stdout=_clip_diag(proc.stdout),
+                raw_stderr=_clip_diag(proc.stderr),
                 duration_sec=duration,
                 error=f"agy fixer 失败 ({proc.returncode}): {err_msg}",
+                conversation_id=returned_cid,
+            )
+        if not response_text:
+            return AgentResult(
+                provider="gemini-fixer",
+                ok=False,
+                data=None,
+                raw_stdout=_clip_diag(proc.stdout),
+                raw_stderr=_clip_diag(proc.stderr),
+                duration_sec=duration,
+                error="agy fixer 返回空响应",
                 conversation_id=returned_cid,
             )
         return AgentResult(
             provider="gemini-fixer",
             ok=True,
             data={"output": response_text},
-            raw_stdout=response_text or proc.stdout,
-            raw_stderr=proc.stderr,
+            raw_stdout=_clip_diag(response_text),
+            raw_stderr="",
             duration_sec=duration,
             conversation_id=returned_cid,
         )

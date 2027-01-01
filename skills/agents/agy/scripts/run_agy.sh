@@ -183,10 +183,18 @@ if [[ -n "$save_result" ]]; then
   save_result="$(abspath "$save_result")"
 fi
 
+# Per-run isolated staging dir inside out_dir so concurrent runs sharing --out-dir
+# never clobber each other's prompt, logs, meta.json, exit code, or --save-result.
+run_stage="$(mktemp -d "$out_dir/.run.XXXXXX")"
+cleanup_run_stage() {
+  rm -rf "${run_stage:-}" 2>/dev/null || true
+}
+trap cleanup_run_stage EXIT
+
 if [[ -n "$prompt_file" ]]; then
   prompt_path="$(abspath "$prompt_file")"
 else
-  prompt_path="$out_dir/prompt.txt"
+  prompt_path="$run_stage/prompt.txt"
   cat >"$prompt_path"
 fi
 
@@ -287,7 +295,7 @@ cmd+=(--print "$effective_prompt")
 
 rc=0
 start_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
-python3 - "$run_cwd" "${timeout_sec:-0}" "${idle_timeout_sec:-0}" "$out_dir/raw.json" "$out_dir/stderr.log" env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" <<'PY' &
+python3 - "$run_cwd" "${timeout_sec:-0}" "${idle_timeout_sec:-0}" "$run_stage/raw.json" "$run_stage/stderr.log" env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" <<'PY' &
 import os, signal, subprocess, sys, time
 
 cwd = sys.argv[1]
@@ -403,24 +411,29 @@ done
 trap - TERM INT
 end_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
 
-python3 - "$out_dir" "$rc" "$model" "$mode" "$run_cwd" "$worktree_dir" "$worktree_branch" "$worktree_base_sha" "$skip_hook" "$start_ts" "$end_ts" "$conversation_id" <<'PY'
+python3 - "$out_dir" "$run_stage" "$rc" "$model" "$mode" "$run_cwd" "$worktree_dir" "$worktree_branch" "$worktree_base_sha" "$skip_hook" "$start_ts" "$end_ts" "$conversation_id" "$keep_logs" "$prompt_path" <<'PY'
+import fcntl
 import json
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
-rc = int(sys.argv[2])
-model = sys.argv[3]
-mode = sys.argv[4]
-run_cwd = sys.argv[5]
-wt_dir = sys.argv[6]
-wt_branch = sys.argv[7]
-wt_base_sha = sys.argv[8]
-skip_hook = sys.argv[9]
-wall_duration = round(max(0.0, float(sys.argv[11]) - float(sys.argv[10])), 3)
-input_conv_id = sys.argv[12]
+run_stage = Path(sys.argv[2])
+rc = int(sys.argv[3])
+model = sys.argv[4]
+mode = sys.argv[5]
+run_cwd = sys.argv[6]
+wt_dir = sys.argv[7]
+wt_branch = sys.argv[8]
+wt_base_sha = sys.argv[9]
+skip_hook = sys.argv[10]
+wall_duration = round(max(0.0, float(sys.argv[12]) - float(sys.argv[11])), 3)
+input_conv_id = sys.argv[13]
+keep_logs = sys.argv[14] == "1"
+prompt_path = Path(sys.argv[15])
 
 if not wt_dir and (run_cwd.startswith("/tmp/agent-wt/") or run_cwd.startswith("/private/tmp/agent-wt/")):
     wt_dir = run_cwd
@@ -437,8 +450,9 @@ def read_tail_text(path: Path, max_bytes: int = 16384) -> str:
     except OSError:
         return ""
 
-raw_path = out_dir / "raw.json"
-stderr_tail = read_tail_text(out_dir / "stderr.log", max_bytes=16384)
+raw_path = run_stage / "raw.json"
+stderr_path = run_stage / "stderr.log"
+stderr_tail = read_tail_text(stderr_path, max_bytes=16384)
 
 data = None
 init_conv_id = ""
@@ -556,20 +570,13 @@ def classify_failure(exit_code, st, err_text, stderr_str, fin_reason):
 
 failure_kind = classify_failure(rc, status, error_msg, stderr_tail, finished_reason)
 
+stage_result_path = run_stage / "result.txt"
 result_path = out_dir / "result.txt"
 # Only publish response text to result.txt on clean success; on failure wipe stale result.txt
 # while preserving raw.json + stderr.log for diagnostics.
 publish_text = response if rc == 0 else ""
-tmp_fd, tmp_res = tempfile.mkstemp(dir=str(out_dir), prefix=".result.agy.", suffix=".tmp")
-try:
-    with os.fdopen(tmp_fd, "w", encoding="utf-8") as tf:
-        tf.write(publish_text)
-    os.replace(tmp_res, str(result_path))
-except Exception:
-    if os.path.exists(tmp_res):
-        os.unlink(tmp_res)
-    raise
-result_bytes = result_path.stat().st_size
+stage_result_path.write_text(publish_text, encoding="utf-8")
+result_bytes = stage_result_path.stat().st_size
 
 meta = {
     "exit": rc,
@@ -596,7 +603,40 @@ meta = {
     "result_dir": str(out_dir),
     "result_file": str(result_path),
 }
-(out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+meta_text = json.dumps(meta, ensure_ascii=False, indent=2)
+(run_stage / "meta.json").write_text(meta_text, encoding="utf-8")
+
+def atomic_copy_to(src: Path, dst: Path) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        shutil.copy2(str(src), tmp_name)
+        os.replace(tmp_name, str(dst))
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+# Publish artifacts to shared out_dir atomically under a short flock while keeping private
+# run_stage copies intact for this run's own rc/stats/--save-result steps.
+lock_path = out_dir / ".publish.flock"
+with lock_path.open("a+", encoding="utf-8") as lkf:
+    fcntl.flock(lkf.fileno(), fcntl.LOCK_EX)
+    try:
+        atomic_copy_to(stage_result_path, result_path)
+        atomic_copy_to(run_stage / "meta.json", out_dir / "meta.json")
+        if prompt_path == run_stage / "prompt.txt" and prompt_path.exists():
+            atomic_copy_to(prompt_path, out_dir / "prompt.txt")
+        if rc != 0 or keep_logs or result_bytes == 0:
+            if raw_path.exists():
+                atomic_copy_to(raw_path, out_dir / "raw.json")
+            if stderr_path.exists():
+                atomic_copy_to(stderr_path, out_dir / "stderr.log")
+        else:
+            (out_dir / "raw.json").unlink(missing_ok=True)
+            (out_dir / "stderr.log").unlink(missing_ok=True)
+    finally:
+        fcntl.flock(lkf.fileno(), fcntl.LOCK_UN)
 
 def kv(k, v):
     if v is not None and v != "":
@@ -626,31 +666,27 @@ if error_msg:
     kv("error", error_msg.splitlines()[0][:240])
 PY
 
-if [[ -f "$out_dir/meta.json" ]]; then
-  rc="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("exit", 1)))' "$out_dir/meta.json" 2>/dev/null || echo 1)"
+# Always read this run's private meta.json & result.txt so concurrent --out-dir runs cannot interfere.
+if [[ -f "$run_stage/meta.json" ]]; then
+  rc="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("exit", 1)))' "$run_stage/meta.json" 2>/dev/null || echo 1)"
 fi
 
-if [[ -f "$STATS_BIN" && -f "$out_dir/meta.json" ]]; then
+if [[ -f "$STATS_BIN" && -f "$run_stage/meta.json" ]]; then
   resumed_flag=()
   [[ -n "$conversation_id" ]] && resumed_flag=(--resumed)
-  python3 "$STATS_BIN" record --meta "$out_dir/meta.json" --runner agy ${resumed_flag[@]+"${resumed_flag[@]}"} >/dev/null 2>&1 || true
+  python3 "$STATS_BIN" record --meta "$run_stage/meta.json" --runner agy ${resumed_flag[@]+"${resumed_flag[@]}"} >/dev/null 2>&1 || true
 fi
 
-# Atomically persist result.txt to --save-result only on clean non-empty success.
-if [[ -n "$save_result" && "$rc" -eq 0 && -s "$out_dir/result.txt" ]]; then
+# Atomically persist this run's private result.txt to --save-result only on clean non-empty success.
+if [[ -n "$save_result" && "$rc" -eq 0 && -s "$run_stage/result.txt" ]]; then
   save_dir="$(dirname "$save_result")"
   mkdir -p "$save_dir"
   save_tmp="$(mktemp "$save_dir/.save-result.XXXXXX")"
-  if cp "$out_dir/result.txt" "$save_tmp" && mv -f "$save_tmp" "$save_result"; then
+  if cp "$run_stage/result.txt" "$save_tmp" && mv -f "$save_tmp" "$save_result"; then
     echo "saved_result=$save_result"
   else
     rm -f "$save_tmp"
   fi
-fi
-
-# Only remove bulky raw logs when exit=0 AND result.txt is non-empty.
-if [[ "$rc" -eq 0 && "$keep_logs" != "1" && -s "$out_dir/result.txt" ]]; then
-  rm -f "$out_dir/raw.json" "$out_dir/stderr.log"
 fi
 
 exit "$rc"

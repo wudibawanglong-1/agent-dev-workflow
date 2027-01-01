@@ -1,8 +1,10 @@
+import concurrent.futures
 import json
 import os
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -514,6 +516,61 @@ class TestRunGptHardening(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(child_pid, 0)
 
+    def test_concurrent_shared_out_dir_never_clobbers_exit_or_save_result(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-gpt-conc-") as td:
+            tmp = Path(td)
+            # Slow PASS run vs fast FAIL run sharing the exact same --out-dir
+            _make_executable(
+                tmp / "codex",
+                "#!/usr/bin/env python3\n"
+                "import sys, time\n"
+                "args = sys.argv[1:]\n"
+                "out_p = args[args.index('--output-last-message') + 1]\n"
+                "prompt = sys.stdin.read()\n"
+                "if 'SLOW_PASS' in prompt:\n"
+                "    time.sleep(0.6)\n"
+                "    open(out_p, 'w', encoding='utf-8').write('PASS_PAYLOAD\\n')\n"
+                "    sys.exit(0)\n"
+                "time.sleep(0.1)\n"
+                "sys.stderr.write('fast failure\\n')\n"
+                "sys.exit(1)\n",
+            )
+            shared_out = tmp / "shared"
+            saved_ok = tmp / "saved_ok.md"
+            saved_fail = tmp / "saved_fail.md"
+            env = self._base_env(tmp, tmp / "m.sqlite", tmp / "ledger.tsv")
+
+            def _run(prompt_txt: str, save_p: Path):
+                return subprocess.run(
+                    [
+                        str(RUN_GPT),
+                        "--sandbox",
+                        "read-only",
+                        "--cwd",
+                        str(tmp),
+                        "--out-dir",
+                        str(shared_out),
+                        "--save-result",
+                        str(save_p),
+                    ],
+                    input=prompt_txt,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=20,
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f_ok = pool.submit(_run, "SLOW_PASS", saved_ok)
+                f_fail = pool.submit(_run, "FAST_FAIL", saved_fail)
+                r_ok, r_fail = f_ok.result(), f_fail.result()
+
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual(r_fail.returncode, 1)
+            self.assertTrue(saved_ok.exists())
+            self.assertEqual(saved_ok.read_text(encoding="utf-8").strip(), "PASS_PAYLOAD")
+            self.assertFalse(saved_fail.exists())
+
 
 class TestReviewLoopAdaptersHardening(unittest.TestCase):
     def _load_adapters(self):
@@ -534,15 +591,13 @@ class TestReviewLoopAdaptersHardening(unittest.TestCase):
             return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory(prefix="test-rl-env-") as td:
-            schema = Path(td) / "schema.json"
-            schema.write_text("{}", encoding="utf-8")
             with mock.patch.dict(os.environ, {"GPT_CAVEMAN_MODE": "   "}, clear=False):
                 with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/codex"):
                     with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=fake_run):
                         mod.run_codex_review(
                             repo_dir=Path(td),
                             prompt="review",
-                            schema_path=schema,
+                            schema_path=SCHEMAS_DIR / "review.schema.json",
                             model="gpt-6.3-astra",
                             reasoning_effort="medium",
                             timeout_sec=10,
@@ -568,17 +623,32 @@ class TestReviewLoopAdaptersHardening(unittest.TestCase):
                     r1 = mod.run_codex_review(Path(td), "p", review_schema)
             self.assertFalse(r1.ok)
 
+            # 1b. Codex rc=0 WITHOUT writing -o file (LGTM only in stdout) -> MUST be ok=False
+            def codex_no_o_file(*_args, **_kwargs):
+                return subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=json.dumps({"summary": "LGTM", "findings": []}),
+                    stderr="",
+                )
+
+            with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/codex"):
+                with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=codex_no_o_file):
+                    r1b = mod.run_codex_review(Path(td), "p", review_schema)
+            self.assertFalse(r1b.ok)
+
             # 2. AGY rc=0 with outer status=ERROR containing empty findings -> MUST be ok=False
             def agy_err_env(*_args, **_kwargs):
                 return subprocess.CompletedProcess(
                     args=[],
                     returncode=0,
-                    stdout=json.dumps(
+                    stdout="WARNING: transient note\n" + json.dumps(
                         {
                             "status": "ERROR",
                             "error": "quota exceeded",
                             "response": json.dumps({"summary": "LGTM", "findings": []}),
-                        }
+                        },
+                        indent=2,
                     ),
                     stderr="",
                 )
@@ -587,6 +657,46 @@ class TestReviewLoopAdaptersHardening(unittest.TestCase):
                 with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=agy_err_env):
                     r2 = mod.run_agy_structured(Path(td), "p", review_schema, ("summary", "findings"))
             self.assertFalse(r2.ok)
+
+            # 2b. AGY stream-json with only step_update carrying LGTM (no result event) -> MUST be ok=False
+            def agy_step_only(*_args, **_kwargs):
+                return subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=(
+                        '{"event":"init","conversation_id":"c1"}\n'
+                        '{"event":"step_update","step_update":{"text":"{\\"summary\\":\\"LGTM\\",\\"findings\\":[]}"}}\n'
+                    ),
+                    stderr="",
+                )
+
+            with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/agy"):
+                with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=agy_step_only):
+                    r2b = mod.run_agy_structured(Path(td), "p", review_schema, ("summary", "findings"))
+            self.assertFalse(r2b.ok)
+
+            # 2c. AGY missing status field -> MUST be ok=False
+            def agy_no_status(*_args, **_kwargs):
+                return subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=json.dumps({"response": json.dumps({"summary": "LGTM", "findings": []})}),
+                    stderr="",
+                )
+
+            with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/agy"):
+                with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=agy_no_status):
+                    r2c = mod.run_agy_structured(Path(td), "p", review_schema, ("summary", "findings"))
+            self.assertFalse(r2c.ok)
+
+            # 2d. AGY Fixer returning {} -> MUST be ok=False
+            def agy_fixer_empty(*_args, **_kwargs):
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout="{}", stderr="")
+
+            with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/agy"):
+                with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=agy_fixer_empty):
+                    r2d = mod.run_agy_fixer(Path(td), "fix it")
+            self.assertFalse(r2d.ok)
 
             # 3. AGY rc=0, status=SUCCESS, but invalid finding schema -> MUST be ok=False
             def agy_bad_schema(*_args, **_kwargs):
@@ -608,6 +718,12 @@ class TestReviewLoopAdaptersHardening(unittest.TestCase):
             self.assertFalse(r3.ok)
             self.assertIn("Schema", r3.error or "")
 
+            # 4. Missing or empty schema file MUST fail closed
+            empty_schema = Path(td) / "empty.json"
+            empty_schema.write_text("{}", encoding="utf-8")
+            self.assertIsNotNone(mod.validate_against_schema({"summary": "LGTM", "findings": []}, empty_schema))
+            self.assertIsNotNone(mod.validate_against_schema({"summary": "LGTM", "findings": []}, Path(td) / "missing.json"))
+
     def test_run_subprocess_in_pgrp_kills_grandchild_on_timeout(self) -> None:
         mod = self._load_adapters()
         with tempfile.TemporaryDirectory(prefix="test-rl-pgrp-") as td:
@@ -619,6 +735,47 @@ class TestReviewLoopAdaptersHardening(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 mod.run_subprocess_in_pgrp(cmd, cwd=td, timeout=1.0, shell=True, grace_sec=0.5)
             gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+
+    def test_external_sigterm_terminates_registered_adapter_pgrps(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-rl-sigterm-") as td:
+            tmp = Path(td)
+            pid_file = tmp / "gc.pid"
+            gc_script = tmp / "gc.py"
+            gc_script.write_text(
+                "import os, signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            harness = tmp / "harness.py"
+            tools_dir = REPO_ROOT / "tools/review-loop"
+            harness.write_text(
+                f"import sys\n"
+                f"sys.path.insert(0, {str(tools_dir)!r})\n"
+                "import adapters, review_loop\n"
+                "review_loop.install_signal_handlers(adapters)\n"
+                f"cmd = f'{{sys.executable}} {str(gc_script)} {str(pid_file)} & sleep 60'\n"
+                f"adapters.run_subprocess_in_pgrp(cmd, cwd={str(tmp)!r}, shell=True, timeout=30)\n",
+                encoding="utf-8",
+            )
+            parent = subprocess.Popen(
+                [sys.executable, str(harness)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists(), "grandchild did not start")
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            parent.send_signal(signal.SIGTERM)
+            parent.communicate(timeout=10)
+            self.assertNotEqual(parent.returncode, 0)
+            time.sleep(0.2)
             with self.assertRaises(ProcessLookupError):
                 os.kill(gc_pid, 0)
 

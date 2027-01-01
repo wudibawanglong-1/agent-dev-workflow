@@ -404,7 +404,9 @@ def detect_blast_radius(
     kept: list[FileChange],
     explicit_flag: bool | None = None,
 ) -> tuple[bool, list[dict[str, object]]]:
-    """Deterministically flag changes likely to affect callers/consumers outside the diff."""
+    """Deterministically flag changes likely to affect callers/consumers outside the diff.
+    Evaluates BOTH rename endpoints (fc.git_paths) so cross-module moves and prod->test moves
+    never escape blast-radius analysis."""
     if explicit_flag is False:
         return False, []
 
@@ -415,24 +417,27 @@ def detect_blast_radius(
     module_files: dict[str, list[str]] = {}
 
     for fc in prod_files:
-        path = fc.path
-        norm = f"/{path.lstrip('/').lower()}"
-        name = Path(path).name
-        stem = Path(path).stem
-        ext = Path(path).suffix.lower()
+        endpoints = fc.git_paths or (fc.path,)
+        for ep in endpoints:
+            norm = f"/{ep.lstrip('/').lower()}"
+            name = Path(ep).name
+            stem = Path(ep).stem
+            ext = Path(ep).suffix.lower()
 
-        if any(seg in norm for seg in BLAST_RADIUS_SHARED_SEGMENTS):
-            shared_files.append(path)
-        if name in BLAST_RADIUS_BUILD_FILES:
-            build_files.append(path)
-        if ext in BLAST_RADIUS_INFRA_EXTENSIONS or (
-            fc.tier == "core" and any(kw in stem for kw in BLAST_RADIUS_INFRA_KEYWORDS)
-        ):
-            infra_files.append(path)
+            if any(seg in norm for seg in BLAST_RADIUS_SHARED_SEGMENTS):
+                shared_files.append(ep)
+            if name in BLAST_RADIUS_BUILD_FILES:
+                build_files.append(ep)
+            if (
+                ext in BLAST_RADIUS_INFRA_EXTENSIONS
+                or _is_resource_or_assembly_path(ep)
+                or (fc.tier == "core" and any(kw in stem for kw in BLAST_RADIUS_INFRA_KEYWORDS))
+            ):
+                infra_files.append(ep)
 
-        bucket = module_bucket(path)
-        if bucket and fc.tier == "core":
-            module_files.setdefault(bucket, []).append(path)
+            bucket = module_bucket(ep)
+            if bucket and fc.tier == "core":
+                module_files.setdefault(bucket, []).append(ep)
 
     triggers: list[dict[str, object]] = []
     if explicit_flag is True:
@@ -494,6 +499,10 @@ def parse_numstat_z(raw: str) -> list[FileChange]:
             and deleted == 0
             and is_skippable_pure_rename(git_paths[0], git_paths[-1])
         )
+        # Classify renames using BOTH endpoints: test-only ONLY when all endpoints are test paths,
+        # and keep 'core' tier if ANY endpoint classifies as core.
+        all_endpoints_test = all(is_test_file(p) for p in git_paths)
+        merged_tier = "core" if any(classify_tier(p) == "core" for p in git_paths) else "boilerplate"
         changes.append(
             FileChange(
                 path=path,
@@ -501,12 +510,70 @@ def parse_numstat_z(raw: str) -> list[FileChange]:
                 added=added,
                 deleted=deleted,
                 is_binary=is_binary,
-                is_test=is_test_file(path),
+                is_test=all_endpoints_test,
                 is_pure_rename=is_pure_rename,
-                tier=classify_tier(path),
+                tier=merged_tier,
             )
         )
     return changes
+
+
+def _git_diff_char_len(repo_dir: Path, from_ref: str, to_ref: str, git_paths: list[str]) -> int:
+    """Measure diff byte length by streaming git diff stdout in 64 KiB chunks (O(1) RAM)."""
+    dedup = list(dict.fromkeys(git_paths))
+    proc = subprocess.Popen(
+        ["git", "diff", "-M", from_ref, to_ref, "--", *dedup],
+        cwd=str(repo_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    total = 0
+    assert proc.stdout is not None
+    while True:
+        buf = proc.stdout.read(65536)
+        if not buf:
+            break
+        total += len(buf)
+    _, err = proc.communicate()
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode,
+            proc.args,
+            stderr=err.decode("utf-8", errors="replace"),
+        )
+    return total
+
+
+def _stream_git_diff_to_file(
+    repo_dir: Path, from_ref: str, to_ref: str, git_paths: list[str], out_path: Path
+) -> bool:
+    """Stream git diff directly to out_path without holding full diff in RAM. Returns True if non-empty."""
+    dedup = list(dict.fromkeys(git_paths))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    has_non_ws = False
+    proc = subprocess.Popen(
+        ["git", "diff", "-M", from_ref, to_ref, "--", *dedup],
+        cwd=str(repo_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    with out_path.open("wb") as fh:
+        while True:
+            buf = proc.stdout.read(65536)
+            if not buf:
+                break
+            if not has_non_ws and buf.strip():
+                has_non_ws = True
+            fh.write(buf)
+    _, err = proc.communicate()
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode,
+            proc.args,
+            stderr=err.decode("utf-8", errors="replace"),
+        )
+    return has_non_ws
 
 
 def git_diff_for_paths(repo_dir: Path, from_ref: str, to_ref: str, git_paths: list[str]) -> str:
@@ -560,7 +627,7 @@ def split_oversized_file_diff(
         if header and not header.endswith("\n"):
             header += "\n"
 
-    budget = max(256, max_chars - len(header))
+    budget = max(64, max_chars - len(header))
     parts: list[str] = []
 
     if not hunks:
@@ -626,9 +693,11 @@ def split_oversized_file_diff(
                     active_hdr = _cont_hdr(sub_idx)
                     line_budget = max(128, budget - len(active_hdr))
                     sub_buf, sub_len = [], 0
-                for start in range(0, len(bl), line_budget):
-                    seg = bl[start : start + line_budget]
+                pos = 0
+                while pos < len(bl):
+                    seg = bl[pos : pos + line_budget]
                     parts.append(header + active_hdr + seg)
+                    pos += len(seg)
                     sub_idx += 1
                     active_hdr = _cont_hdr(sub_idx)
                     line_budget = max(128, budget - len(active_hdr))
@@ -666,9 +735,7 @@ def _plan_chunk_file_lists(
         return []
     total_lines = sum(f.total_lines for f in kept)
     if total_lines <= max_lines and len(kept) <= max_files:
-        full_diff = git_diff_for_paths(repo_dir, from_ref, to_ref, [p for f in kept for p in f.git_paths])
-        full_len = len(full_diff)
-        del full_diff
+        full_len = _git_diff_char_len(repo_dir, from_ref, to_ref, [p for f in kept for p in f.git_paths])
         if full_len <= min(max_chars, max_single_chunk_chars):
             return [kept]
 
@@ -685,16 +752,12 @@ def _plan_chunk_file_lists(
     for grp in dir_groups:
         grp_lines = sum(f.total_lines for f in grp)
         if len(grp) <= max_files and grp_lines <= max_lines:
-            grp_diff = git_diff_for_paths(repo_dir, from_ref, to_ref, [p for f in grp for p in f.git_paths])
-            grp_len = len(grp_diff)
-            del grp_diff
+            grp_len = _git_diff_char_len(repo_dir, from_ref, to_ref, [p for f in grp for p in f.git_paths])
             if grp_len <= max_chars or len(grp) == 1:
                 units.append((grp, grp_lines, grp_len))
                 continue
         for fc in grp:
-            f_diff = git_diff_for_paths(repo_dir, from_ref, to_ref, list(fc.git_paths))
-            f_len = len(f_diff)
-            del f_diff
+            f_len = _git_diff_char_len(repo_dir, from_ref, to_ref, list(fc.git_paths))
             units.append(([fc], fc.total_lines, f_len))
 
     packed: list[list[FileChange]] = []
@@ -894,7 +957,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     for fc in all_changes:
         if fc.is_pure_rename:
             skipped_renames.append(fc.path)
-        elif should_exclude(fc.path, fc.is_binary, extra_excludes):
+        elif fc.is_binary or all(should_exclude(p, False, extra_excludes) for p in fc.git_paths):
             skipped_noise.append(fc.path)
         elif fc.is_test and not args.include_tests:
             skipped_tests.append(fc.path)
@@ -1116,7 +1179,7 @@ def cmd_delta(args: argparse.Namespace) -> int:
     for fc in all_changes:
         if fc.is_pure_rename:
             skipped_renames.append(fc.path)
-        elif should_exclude(fc.path, fc.is_binary, extra_excludes):
+        elif fc.is_binary or all(should_exclude(p, False, extra_excludes) for p in fc.git_paths):
             skipped_noise.append(fc.path)
         elif fc.is_test and not args.include_tests:
             skipped_tests.append(fc.path)
@@ -1124,17 +1187,22 @@ def cmd_delta(args: argparse.Namespace) -> int:
             kept.append(fc)
 
     all_changed_paths = sorted({p for fc in all_changes for p in (fc.path, *fc.git_paths)})
-    diff_text = (
-        git_diff_for_paths(repo_dir, args.pre, post_tree, [p for f in kept for p in f.git_paths])
-        if kept
-        else ""
-    )
     out_file: str | None = None
+    has_delta = False
     if args.out:
         out_path = Path(args.out).expanduser().resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(diff_text, encoding="utf-8")
+        if kept:
+            has_delta = _stream_git_diff_to_file(
+                repo_dir, args.pre, post_tree, [p for f in kept for p in f.git_paths], out_path
+            )
+        else:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text("", encoding="utf-8")
         out_file = str(out_path)
+    elif kept:
+        has_delta = _git_diff_char_len(
+            repo_dir, args.pre, post_tree, [p for f in kept for p in f.git_paths]
+        ) > 0
 
     expected: list[str] = []
     if args.expected_files:
@@ -1148,7 +1216,7 @@ def cmd_delta(args: argparse.Namespace) -> int:
     payload = {
         "pre_tree": args.pre,
         "post_tree": post_tree,
-        "has_delta": bool(diff_text.strip()),
+        "has_delta": has_delta,
         "has_any_change": bool(changed_set),
         "changed_files": [f.path for f in kept],
         "all_changed_files": all_changed_paths,

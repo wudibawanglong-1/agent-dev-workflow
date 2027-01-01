@@ -428,34 +428,28 @@ PY
     fi
 
     meta_file="$(branch_meta_file "$wt_branch")"
-    has_meta_base="0"
-    if [[ -f "$meta_file" ]]; then
-      base_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("base_sha",""))' "$meta_file")"
-      if [[ -n "$base_sha" ]]; then
-        has_meta_base="1"
-      fi
-    else
-      base_sha="$(git -C "$repo_root_real" merge-base "$target_branch" "$wt_branch")"
+    if [[ ! -f "$meta_file" ]]; then
+      echo "Refusing to land: missing recorded base_sha metadata for ${wt_branch} (${meta_file}). Verify branch base and run 'worktree.sh set-base --worktree ${wt_dir_real} --base <ref>' first." >&2
+      exit 2
     fi
+    base_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("base_sha",""))' "$meta_file" 2>/dev/null || true)"
     if [[ -z "$base_sha" ]]; then
-      echo "Unable to determine base commit for $wt_branch" >&2
-      exit 4
+      echo "Refusing to land: empty or unreadable base_sha in ${meta_file}. Run 'worktree.sh set-base --worktree ${wt_dir_real} --base <ref>' first." >&2
+      exit 2
     fi
 
-    # Verify batch base ancestry so `land` (and `--squash`) cannot drag unrelated commits from another branch.
-    if [[ "$has_meta_base" == "1" ]]; then
-      if ! git -C "$repo_root_real" cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
-        echo "Recorded batch base commit not found in repo: $base_sha" >&2
-        exit 4
-      fi
-      if ! git -C "$repo_root_real" merge-base --is-ancestor "$base_sha" "$orig_head"; then
-        echo "Refusing to land: batch base ${base_sha:0:10} is not an ancestor of target branch ${target_branch} (${orig_head:0:10}); landing would drag unrelated commits. Rebase onto ${target_branch} and update base via 'worktree.sh set-base --worktree <wt> --base <ref>' first." >&2
-        exit 2
-      fi
-      if ! git -C "$wt_dir_real" merge-base --is-ancestor "$base_sha" HEAD && ! git -C "$wt_dir_real" merge-base --is-ancestor "$orig_head" HEAD; then
-        echo "Refusing to land: worktree HEAD does not descend from batch base ${base_sha:0:10} or target ${target_branch} (${orig_head:0:10})." >&2
-        exit 2
-      fi
+    # Always enforce batch base ancestry so `land` (and `--squash`) cannot drag unrelated commits from another branch.
+    if ! git -C "$repo_root_real" cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+      echo "Recorded batch base commit not found in repo: $base_sha" >&2
+      exit 4
+    fi
+    if ! git -C "$repo_root_real" merge-base --is-ancestor "$base_sha" "$orig_head"; then
+      echo "Refusing to land: batch base ${base_sha:0:10} is not an ancestor of target branch ${target_branch} (${orig_head:0:10}); landing would drag unrelated commits. Rebase onto ${target_branch} and update base via 'worktree.sh set-base --worktree <wt> --base <ref>' first." >&2
+      exit 2
+    fi
+    if ! git -C "$wt_dir_real" merge-base --is-ancestor "$base_sha" HEAD && ! git -C "$wt_dir_real" merge-base --is-ancestor "$orig_head" HEAD; then
+      echo "Refusing to land: worktree HEAD does not descend from batch base ${base_sha:0:10} or target ${target_branch} (${orig_head:0:10})." >&2
+      exit 2
     fi
 
     # Informational only: the batch may have been cut from an older ancestor tip than the target branch
@@ -586,28 +580,83 @@ PY
     cp_err=""
     if ! cp_err="$(git -C "$repo_root_real" cherry-pick "${commits[@]}" 2>&1)"; then
       conflicts="$(git -C "$repo_root_real" diff --name-only --diff-filter=U | paste -sd ',' -)"
-      if [[ -e "$repo_git_dir/CHERRY_PICK_HEAD" || -d "$repo_git_dir/sequencer" ]]; then
-        git -C "$repo_root_real" cherry-pick --abort >/dev/null 2>&1 || true
-      fi
-      # Guarded atomic rollback: ONLY reset when still on orig_target_branch AND HEAD only advanced from orig_head.
+
+      # Check target branch ownership BEFORE aborting or modifying any git state.
       cur_branch_after="$(git -C "$repo_root_real" symbolic-ref --short HEAD 2>/dev/null || true)"
-      cur_head_after="$(git -C "$repo_root_real" rev-parse HEAD 2>/dev/null || true)"
+      cur_head_before_abort="$(git -C "$repo_root_real" rev-parse HEAD 2>/dev/null || true)"
       if [[ "$cur_branch_after" != "$orig_target_branch" ]]; then
-        echo "Warning: external branch switch detected during rollback (expected ${orig_target_branch}, found ${cur_branch_after:-detached}); refusing git reset --hard to preserve state." >&2
+        echo "Warning: external branch switch detected during cherry-pick failure (expected ${orig_target_branch}, found ${cur_branch_after:-detached}); preserving repo state without abort/reset." >&2
         printf 'landed=error\ntarget_branch=%s\nworktree_dir=%s\nworktree_branch=%s\nerror=external_branch_drift_during_rollback\n' \
           "$orig_target_branch" "$wt_dir_real" "$wt_branch"
         exit 4
       fi
-      if [[ "$cur_head_after" != "$orig_head" ]]; then
-        if git -C "$repo_root_real" merge-base --is-ancestor "$orig_head" "$cur_head_after" 2>/dev/null; then
+
+      # Verify any commits added between orig_head and cur_head_before_abort match the exact prefix of
+      # our cherry-pick sequence (author identity + author timestamp + commit message). If an external
+      # commit arrived concurrently, refuse both abort and reset to avoid losing external work.
+      only_our_commits="1"
+      if [[ "$cur_head_before_abort" != "$orig_head" ]]; then
+        if ! python3 - "$repo_root_real" "$orig_head" "$cur_head_before_abort" "${commits[@]}" <<'PY'
+import subprocess, sys
+repo, orig_head, cur_head = sys.argv[1], sys.argv[2], sys.argv[3]
+src_commits = sys.argv[4:]
+def git(*args):
+    return subprocess.run(["git", "-C", repo, *args], text=True, capture_output=True)
+if git("merge-base", "--is-ancestor", orig_head, cur_head).returncode != 0:
+    sys.exit(1)
+rev = git("rev-list", "--reverse", f"{orig_head}..{cur_head}")
+if rev.returncode != 0:
+    sys.exit(1)
+advanced = [ln.strip() for ln in rev.stdout.splitlines() if ln.strip()]
+if len(advanced) > len(src_commits):
+    sys.exit(1)
+fmt = "%an%x00%ae%x00%at%x00%B"
+for adv, src in zip(advanced, src_commits):
+    r_adv = git("show", "-s", f"--format={fmt}", adv)
+    r_src = git("show", "-s", f"--format={fmt}", src)
+    if r_adv.returncode != 0 or r_src.returncode != 0 or r_adv.stdout != r_src.stdout:
+        sys.exit(1)
+sys.exit(0)
+PY
+        then
+          only_our_commits="0"
+        fi
+      fi
+
+      if [[ "$only_our_commits" != "1" ]]; then
+        echo "Warning: external commit/HEAD drift detected during rollback (orig=${orig_head}, current=${cur_head_before_abort}); refusing cherry-pick --abort / reset --hard to preserve external commits." >&2
+        printf 'landed=error\ntarget_branch=%s\nworktree_dir=%s\nworktree_branch=%s\nerror=external_head_drift_during_rollback\n' \
+          "$orig_target_branch" "$wt_dir_real" "$wt_branch"
+        exit 4
+      fi
+
+      had_cp_state="0"
+      if [[ -e "$repo_git_dir/CHERRY_PICK_HEAD" || -d "$repo_git_dir/sequencer" ]]; then
+        had_cp_state="1"
+        git -C "$repo_root_real" cherry-pick --abort >/dev/null 2>&1 || true
+      fi
+
+      # Verify post-abort state: never run an unguarded ancestry-only `reset --hard`.
+      cur_branch_post="$(git -C "$repo_root_real" symbolic-ref --short HEAD 2>/dev/null || true)"
+      cur_head_post="$(git -C "$repo_root_real" rev-parse HEAD 2>/dev/null || true)"
+      if [[ "$cur_branch_post" != "$orig_target_branch" ]]; then
+        echo "Warning: branch drifted after abort; preserving repo state." >&2
+        printf 'landed=error\ntarget_branch=%s\nworktree_dir=%s\nworktree_branch=%s\nerror=external_branch_drift_during_rollback\n' \
+          "$orig_target_branch" "$wt_dir_real" "$wt_branch"
+        exit 4
+      fi
+      if [[ "$cur_head_post" != "$orig_head" ]]; then
+        # Only reset if we proved this exact HEAD was created by our own cherry-pick sequencer AND no external commit arrived.
+        if [[ "$had_cp_state" == "1" && "$cur_head_post" == "$cur_head_before_abort" ]]; then
           git -C "$repo_root_real" reset --hard -q "$orig_head"
         else
-          echo "Warning: external HEAD drift detected during rollback (orig=${orig_head}, current=${cur_head_after}); refusing git reset --hard to preserve state." >&2
+          echo "Warning: HEAD (${cur_head_post}) does not match orig_head (${orig_head}) without provable cherry-pick state; refusing git reset --hard." >&2
           printf 'landed=error\ntarget_branch=%s\nworktree_dir=%s\nworktree_branch=%s\nerror=external_head_drift_during_rollback\n' \
             "$orig_target_branch" "$wt_dir_real" "$wt_branch"
           exit 4
         fi
       fi
+
       if [[ -n "$conflicts" ]]; then
         printf 'landed=conflict\ntarget_branch=%s\nworktree_dir=%s\nworktree_branch=%s\nconflict_files=%s\n' \
           "$orig_target_branch" "$wt_dir_real" "$wt_branch" "$conflicts"
@@ -691,26 +740,23 @@ PY
         rm -f "$(branch_meta_file "$wt_branch")"
         printf 'removed=%s\nbranch_deleted=%s\n' "$wt_dir_real" "$wt_branch"
       else
+        # Capture exact wt_head FIRST to prevent TOCTOU race where a concurrent commit lands
+        # between is_branch_landed and update-ref -d.
+        wt_head="$(git -C "$wt_dir_real" rev-parse HEAD)"
         wt_dirty="$(git -C "$wt_dir_real" status --porcelain --untracked-files=all)"
         if [[ -n "$wt_dirty" ]]; then
           echo "Refusing to remove dirty worktree (pass --force to discard uncommitted/untracked changes): $wt_dir_real" >&2
           printf '%s\n' "$wt_dirty" | head -n 20 >&2
           exit 2
         fi
-        if ! is_branch_landed "$repo_root_real" "$wt_branch"; then
-          echo "Refusing to remove worktree with unlanded commits on $wt_branch (land first or pass --force to discard): $wt_dir_real" >&2
+        if ! is_branch_landed "$repo_root_real" "$wt_head"; then
+          echo "Refusing to remove worktree with unlanded commits on $wt_branch (${wt_head:0:10}) (land first or pass --force to discard): $wt_dir_real" >&2
           exit 2
         fi
-        wt_head="$(git -C "$wt_dir_real" rev-parse HEAD)"
-        if ! git -C "$repo_root_real" worktree remove "$wt_dir_real"; then
-          echo "Non-force worktree remove failed (possible concurrent writes); preserving: $wt_dir_real" >&2
+        if ! safe_cleanup_worktree "$repo_root_real" "$wt_dir_real" "$wt_branch" "$wt_head" "$(branch_meta_file "$wt_branch")"; then
+          echo "Safe non-force remove failed (worktree or branch drifted concurrently); preserving: $wt_dir_real" >&2
           exit 4
         fi
-        if ! git -C "$repo_root_real" update-ref -d "refs/heads/$wt_branch" "$wt_head" 2>/dev/null; then
-          echo "Branch $wt_branch moved during remove; preserving branch ref." >&2
-          exit 4
-        fi
-        rm -f "$(branch_meta_file "$wt_branch")"
         printf 'removed=%s\nbranch_deleted=%s\n' "$wt_dir_real" "$wt_branch"
       fi
     else

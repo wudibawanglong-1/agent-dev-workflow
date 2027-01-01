@@ -267,6 +267,88 @@ class TestWorktreeHardening(unittest.TestCase):
             finally:
                 self._cleanup_wt(repo, wt_dir)
 
+    def test_land_refuses_missing_meta_base_until_set_base(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-wt-nometa-") as td:
+            repo = _init_repo(Path(td))
+            c = _wt("create", "--repo", str(repo), "--name", "nometa")
+            self.assertEqual(c.returncode, 0, c.stderr)
+            kv = _parse_kv(c.stdout)
+            wt_dir = kv["worktree_dir"]
+            wt_branch = kv["worktree_branch"]
+            meta_file = Path("/tmp/agent-wt/.meta") / (wt_branch.replace("/", "_") + ".json")
+            try:
+                (Path(wt_dir) / "m.txt").write_text("hello\n", encoding="utf-8")
+                _git(Path(wt_dir), "add", "-A")
+                _git(Path(wt_dir), "commit", "-m", "m change")
+
+                # Remove batch metadata -> land and --squash must BOTH refuse
+                meta_file.unlink()
+                r_no = _wt("land", "--repo", str(repo), "--worktree", wt_dir)
+                self.assertEqual(r_no.returncode, 2)
+                self.assertIn("missing recorded base_sha", r_no.stderr)
+
+                r_sq = _wt("land", "--repo", str(repo), "--worktree", wt_dir, "--squash", "--message", "sq")
+                self.assertEqual(r_sq.returncode, 2)
+                self.assertIn("missing recorded base_sha", r_sq.stderr)
+
+                # Explicit set-base restores metadata -> land succeeds
+                sb = _wt("set-base", "--worktree", wt_dir, "--base", "feat/work")
+                self.assertEqual(sb.returncode, 0, sb.stderr)
+                r_ok = _wt("land", "--repo", str(repo), "--worktree", wt_dir)
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr + r_ok.stdout)
+                self.assertTrue((repo / "m.txt").exists())
+            finally:
+                self._cleanup_wt(repo, wt_dir)
+
+    def test_failed_land_rollback_preserves_external_commit_on_target_branch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-wt-extcommit-") as td:
+            repo = _init_repo(Path(td))
+            c = _wt("create", "--repo", str(repo), "--name", "extrb")
+            self.assertEqual(c.returncode, 0, c.stderr)
+            wt_dir = _parse_kv(c.stdout)["worktree_dir"]
+            try:
+                # Commit 1 succeeds cleanly, Commit 2 will conflict on app.txt
+                (Path(wt_dir) / "ok1.txt").write_text("c1\n", encoding="utf-8")
+                _git(Path(wt_dir), "add", "-A")
+                _git(Path(wt_dir), "commit", "-m", "batch c1")
+
+                (Path(wt_dir) / "app.txt").write_text("wt-side\n", encoding="utf-8")
+                _git(Path(wt_dir), "add", "-A")
+                _git(Path(wt_dir), "commit", "-m", "batch c2 conflict")
+
+                # Advance main repo app.txt so batch c2 conflicts
+                (repo / "app.txt").write_text("main-side\n", encoding="utf-8")
+                _git(repo, "add", "-A")
+                _git(repo, "commit", "-m", "main diverge")
+
+                # Inject an external commit during cherry-pick via repo-local post-commit hook
+                # (runs after c1 is picked, right before c2 conflicts!)
+                _git(repo, "config", "core.hooksPath", str(repo / ".git/hooks"))
+                sentinel = repo / ".ext_hook_ran"
+                hook_path = repo / ".git/hooks/post-commit"
+                hook_path.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'if [ ! -f "{sentinel}" ]; then\n'
+                    f'  touch "{sentinel}"\n'
+                    f'  echo "external" > "{repo}/external_work.txt"\n'
+                    f'  git -C "{repo}" add external_work.txt\n'
+                    f'  git -C "{repo}" commit --no-verify -m "external concurrent commit"\n'
+                    "fi\n",
+                    encoding="utf-8",
+                )
+                hook_path.chmod(hook_path.stat().st_mode | stat.S_IXUSR)
+
+                res = _wt("land", "--repo", str(repo), "--worktree", wt_dir)
+                self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
+                self.assertIn("external_head_drift_during_rollback", res.stdout)
+                # External commit must NOT have been wiped by git reset --hard!
+                log_subjects = _git(repo, "log", "-n", "5", "--format=%s").stdout
+                self.assertIn("external concurrent commit", log_subjects)
+                # Clean up conflict state before teardown
+                _git(repo, "cherry-pick", "--abort", check=False)
+            finally:
+                self._cleanup_wt(repo, wt_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

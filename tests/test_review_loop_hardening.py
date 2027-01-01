@@ -207,6 +207,92 @@ class TestReviewHelperAndChunkingHardening(unittest.TestCase):
             self.assertIn("src/main/java/Keep.java", overlap)
             self.assertIn("src/main/java/Gone.java", overlap)
 
+    def test_prod_to_test_rename_not_skipped_and_cross_module_spring_factories_triggers_blast_radius(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-prod2test-") as td:
+            repo = _init_git_repo(Path(td))
+            app_yml = repo / "apps/svc-a/src/main/resources/application.yml"
+            sf = repo / "apps/svc-a/src/main/resources/META-INF/spring.factories"
+            app_yml.parent.mkdir(parents=True)
+            sf.parent.mkdir(parents=True)
+            app_yml.write_text("server:\n  port: 8080\n", encoding="utf-8")
+            sf.write_text("org.springframework.boot.autoconfigure.EnableAutoConfiguration=A\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Move prod application.yml -> test dir, and move spring.factories across modules
+            dest_test = repo / "apps/svc-b/src/test/resources"
+            dest_sf = repo / "apps/svc-b/src/main/resources/META-INF"
+            dest_test.mkdir(parents=True)
+            dest_sf.mkdir(parents=True)
+            _git(repo, "mv", "apps/svc-a/src/main/resources/application.yml", "apps/svc-b/src/test/resources/application.yml")
+            _git(repo, "mv", "apps/svc-a/src/main/resources/META-INF/spring.factories", "apps/svc-b/src/main/resources/META-INF/spring.factories")
+            _git(repo, "commit", "-m", "move prod resource to test and cross-module spring.factories")
+
+            # 1. chunking.stream_diff_chunks_to_dir must NOT skip prod->test rename
+            stream_dir = Path(td) / "stream_chunks"
+            chunks, _, skipped_tests = self.chunking.stream_diff_chunks_to_dir(
+                repo, base_sha, "HEAD", out_dir=stream_dir, include_tests=False
+            )
+            self.assertEqual(skipped_tests, [])
+            self.assertTrue(chunks)
+            all_files = {f for ch in chunks for f in ch.files}
+            self.assertIn("apps/svc-b/src/test/resources/application.yml", all_files)
+            self.assertIn("apps/svc-b/src/main/resources/META-INF/spring.factories", all_files)
+            for ch in chunks:
+                self.assertEqual(ch.diff_text, "", "streamed chunks must not retain diff_text in RAM")
+                self.assertIsNotNone(ch.diff_file)
+                self.assertTrue(ch.diff_file.is_file())
+
+            # 2. review_helper init must keep both AND trigger blast-radius cross_module + contract_or_infra
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(HELPER_PATH),
+                    "init",
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    base_sha,
+                    "--committed-only",
+                    "--out-dir",
+                    str(Path(td) / "helper_out"),
+                ],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["skipped_tests"], [])
+            self.assertEqual(payload["skipped_renames"], [])
+            self.assertTrue(payload["needs_blast_radius"])
+            reasons = {t["reason"] for t in payload["blast_radius_triggers"]}
+            self.assertIn("cross_module", reasons)
+            self.assertIn("contract_or_infra", reasons)
+
+    def test_giant_single_line_hunk_split_preserves_every_character(self) -> None:
+        header = "diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n"
+        hunk_hdr = "@@ -0,0 +1,1 @@\n"
+        # Construct deterministic 4500-char single line where every 10-char block is unique
+        body_line = "+" + "".join(f"{i:09d}|" for i in range(450)) + "\n"
+        full_diff = header + hunk_hdr + body_line
+
+        for mod_name, fn in (
+            ("chunking", self.chunking.split_oversized_file_diff),
+            ("review_helper", self.helper.split_oversized_file_diff),
+        ):
+            parts = fn(full_diff, max_chars=300)
+            self.assertGreater(len(parts), 12, f"{mod_name} should produce >10 parts so header length grows")
+            reconstructed = []
+            for p in parts:
+                self.assertLessEqual(len(p), 300, f"{mod_name} part exceeded max_chars")
+                self.assertTrue(p.startswith(header))
+                rest = p[len(header):]
+                first_nl = rest.index("\n")
+                self.assertTrue(rest[:first_nl].startswith("@@ "))
+                reconstructed.append(rest[first_nl + 1 :])
+            self.assertEqual("".join(reconstructed), body_line, f"{mod_name} dropped/corrupted characters")
+
 
 class TestReviewLoopCliGates(unittest.TestCase):
     @classmethod
@@ -340,6 +426,7 @@ class TestReviewLoopCliGates(unittest.TestCase):
         }
         fix_decision = {
             "id": "T1-1",
+            "finding_ids": ["codex-F1"],
             "sources": ["codex"],
             "file": "a/One.java",
             "line": 1,
@@ -460,6 +547,41 @@ class TestReviewLoopCliGates(unittest.TestCase):
             round_calls["codex"] = 0
             rc_verified, _ = self._run_loop(repo, base_sha, fake1, max_rounds=2)
             self.assertEqual(rc_verified, 0)
+
+        # 7. Incomplete triage (2 findings F1, F2; triage only covers F1) -> BLOCKED (exit 1)
+        with tempfile.TemporaryDirectory(prefix="test-rl-incomp-") as td:
+            repo, base_sha = self._make_two_file_repo(Path(td))
+            f2 = {**sample_finding, "id": "F2", "file": "b/Two.java"}
+            wont_only_f1 = {**fix_decision, "verdict": "WONT_FIX", "finding_ids": ["codex-F1"]}
+            fake = SimpleNamespace(
+                run_codex_review=lambda *a, **kw: self.adapters.AgentResult("codex", True, {"summary": "2", "findings": [sample_finding, f2]}, "", "", 0.1),
+                run_agy_structured=_make_agy_fn({"summary": "partial", "decisions": [wont_only_f1]}),
+                run_agy_fixer=lambda *a, **kw: None,
+                run_subprocess_in_pgrp=self.adapters.run_subprocess_in_pgrp,
+            )
+            rc_inc, run_dir = self._run_loop(repo, base_sha, fake)
+            self.assertEqual(rc_inc, 1)
+            self.assertIn("codex-F2", (run_dir / "report.md").read_text(encoding="utf-8"))
+
+        # 8. FIX decision with empty file="" -> BLOCKED BEFORE Fixer runs (exit 1)
+        with tempfile.TemporaryDirectory(prefix="test-rl-emptyfile-") as td:
+            repo, base_sha = self._make_two_file_repo(Path(td))
+            empty_file_dec = {**fix_decision, "file": ""}
+            fixer_called = {"flag": False}
+
+            def _should_not_run(*_a, **_kw):
+                fixer_called["flag"] = True
+                return self.adapters.AgentResult("gemini-fixer", True, {"output": "x"}, "", "", 0.1)
+
+            fake = SimpleNamespace(
+                run_codex_review=lambda *a, **kw: self.adapters.AgentResult("codex", True, {"summary": "f", "findings": [sample_finding]}, "", "", 0.1),
+                run_agy_structured=_make_agy_fn({"summary": "bad", "decisions": [empty_file_dec]}),
+                run_agy_fixer=_should_not_run,
+                run_subprocess_in_pgrp=self.adapters.run_subprocess_in_pgrp,
+            )
+            rc_ef, _ = self._run_loop(repo, base_sha, fake)
+            self.assertEqual(rc_ef, 1)
+            self.assertFalse(fixer_called["flag"], "Fixer must not run when FIX target file is empty")
 
     def test_cli_rejects_degenerate_empty_diff_and_committed_only_dirty_overlap(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-rl-cli-pre-") as td:
