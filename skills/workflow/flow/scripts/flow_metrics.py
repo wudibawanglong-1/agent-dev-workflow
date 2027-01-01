@@ -30,6 +30,9 @@ WORKFLOW_REPO_ROOT = SCRIPT_DIR.parents[3]
 
 
 def _load_sibling(name: str, path: Path):
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -565,6 +568,19 @@ def _spawn_post_flow_flywheel(
         return False
 
 
+def _find_metrics_table_id(cfg: dict[str, Any], table_name: str | None = None) -> str | None:
+    """Read-only lookup of existing metrics table_id without creating tables or writing config."""
+    base_token = cfg["base_token"]
+    want_name = (table_name or cfg.get("metrics_table_name") or DEFAULT_METRICS_TABLE_NAME).strip()
+    configured_id = str(cfg.get("metrics_table_id") or "").strip()
+    for t in _list_base_tables(base_token):
+        tid = str(t.get("table_id") or t.get("id") or "").strip()
+        tname = str(t.get("name") or "").strip()
+        if (configured_id and tid == configured_id) or (tname == want_name and tid):
+            return tid
+    return None
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     call_timeout = float(os.environ.get("FLOW_METRICS_LARK_TIMEOUT_SEC", str(DEFAULT_METRICS_LARK_TIMEOUT_SEC)))
     total_deadline = float(os.environ.get("FLOW_METRICS_DEADLINE_SEC", str(DEFAULT_METRICS_DEADLINE_SEC)))
@@ -573,17 +589,32 @@ def cmd_sync(args: argparse.Namespace) -> int:
         total_deadline_sec=total_deadline,
     ):
         _, cfg = _load_config_with_path()
-        tbl = ensure_metrics_table(cfg)
-        metrics_tid = tbl["table_id"]
         ledger_rec = flow_feishu._get_record(cfg, args.deliverable_id)
         ledgers = [Path(p).expanduser() for p in (args.ledger or [])]
         collected = collect_local_metrics(args.deliverable_id, ledger_record=ledger_rec, extra_ledgers=ledgers)
-        existing = _get_metrics_record(cfg["base_token"], metrics_tid, args.deliverable_id)
-        fields = build_upsert_fields(collected, existing, args)
 
         if args.dry_run:
-            print(json.dumps({"ok": True, "dry_run": True, "table_id": metrics_tid, "fields": fields}, ensure_ascii=False, indent=2))
+            # Strict read-only dry-run: discover existing table if present, never create table or persist config.
+            metrics_tid = _find_metrics_table_id(cfg)
+            existing = (
+                _get_metrics_record(cfg["base_token"], metrics_tid, args.deliverable_id)
+                if metrics_tid
+                else None
+            )
+            fields = build_upsert_fields(collected, existing, args)
+            print(json.dumps({
+                "ok": True,
+                "dry_run": True,
+                "table_found": bool(metrics_tid),
+                "table_id": metrics_tid,
+                "fields": fields,
+            }, ensure_ascii=False, indent=2))
             return 0
+
+        tbl = ensure_metrics_table(cfg)
+        metrics_tid = tbl["table_id"]
+        existing = _get_metrics_record(cfg["base_token"], metrics_tid, args.deliverable_id)
+        fields = build_upsert_fields(collected, existing, args)
 
         if existing and existing.get("record_id"):
             payload = json.dumps({"update_records": {existing["record_id"]: fields}}, ensure_ascii=False)

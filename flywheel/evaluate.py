@@ -65,6 +65,8 @@ def parse_eval_json(raw_text: str) -> EvalResult:
         data = json.loads(candidate)
     except json.JSONDecodeError as exc:
         return EvalResult(ok=False, failure_kind="schema_error", raw_error=f"invalid_json:{exc}")
+    if not isinstance(data, dict):
+        return EvalResult(ok=False, failure_kind="schema_error", raw_error=f"non_object_json:{type(data).__name__}")
 
     decision = str(data.get("decision") or "no_action")
     if decision not in {"no_action", "observe", "propose"}:

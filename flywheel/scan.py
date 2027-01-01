@@ -131,6 +131,7 @@ def parse_agy_transcript(
     first_prompt = ""
     is_flywheel_eval = False
     max_step = 0
+    has_any_step = False
     saw_read_only = False
     saw_write_fail = False
     review_rounds = 0
@@ -147,11 +148,13 @@ def parse_agy_transcript(
 
             raw_step_idx = step.get("step_index")
             if raw_step_idx is not None:
-                step_idx = int(raw_step_idx)
-                max_step = max(max_step, step_idx)
+                parsed_idx = int(raw_step_idx)
+                max_step = max(max_step + 1, parsed_idx) if has_any_step else parsed_idx
+                step_idx = parsed_idx
             else:
-                max_step += 1
+                max_step = (max_step + 1) if has_any_step else 1
                 step_idx = max_step
+            has_any_step = True
             ts = str(step.get("created_at") or "")
             if ts:
                 last_ts = ts
@@ -343,6 +346,25 @@ def _iter_transcript_sources(
                     continue
 
 
+def record_to_db_row(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert an in-memory parse_agy_transcript record to the row dict shape returned by StateStore."""
+    return {
+        "source": rec["source"],
+        "source_id": rec["source_id"],
+        "root_id": rec.get("root_id", ""),
+        "origin": rec.get("origin", "combat"),
+        "workflow_key": rec.get("workflow_key", ""),
+        "stage": rec.get("stage", ""),
+        "skills_json": json.dumps(rec.get("skills", []), ensure_ascii=False),
+        "cursor_json": json.dumps(rec.get("cursor", {}), ensure_ascii=False),
+        "ended_at": rec.get("ended_at", ""),
+        "signals_json": json.dumps(rec.get("signals", {}), ensure_ascii=False),
+        "evaluated_cursor": int(rec.get("evaluated_cursor", 0)),
+        "status": rec.get("status", "scanned"),
+        "retry_at": rec.get("retry_at", ""),
+    }
+
+
 def scan_incremental(
     store: StateStore,
     cfg: AppConfig,
@@ -351,6 +373,7 @@ def scan_incremental(
     agy_cli_root: Path = AGY_CLI_BRAIN,
     max_age_days: int = 30,
     dry_run: bool = False,
+    out_records: Optional[List[Dict[str, Any]]] = None,
 ) -> ScanStats:
     """Stat-first incremental scan: <1s and 0 tokens when no files changed."""
     skills = core_eval_skills(cfg.repo_root)
@@ -385,6 +408,8 @@ def scan_incremental(
             combat += 1
             if set(rec["signals"]["flags"]) & high_signal_flags:
                 high_sig += 1
+        if out_records is not None:
+            out_records.append(record_to_db_row(rec))
         if not dry_run:
             store.upsert_run(rec)
 

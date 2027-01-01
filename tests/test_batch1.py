@@ -145,6 +145,44 @@ class TestBatch1Scanner(unittest.TestCase):
             scan_incremental(store, cfg, agy_ui_root=fake_brain, agy_cli_root=t / "empty", max_age_days=30)
             self.assertEqual(store.get_run("agy-ui", "bench-branch")["status"], "evaluated")
 
+            # Concurrent scan race guard: mark_run_status with older evaluated_cursor=2 must NOT overwrite max_step=3
+            with target_tx.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "step_index": 3,
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>为什么又漏了边界条件</USER_REQUEST>",
+                    "created_at": "2026-12-26T10:15:00Z",
+                }, ensure_ascii=False) + "\n")
+            scan_incremental(store, cfg, agy_ui_root=fake_brain, agy_cli_root=t / "empty", max_age_days=30)
+            store.mark_run_status("agy-ui", "bench-branch", "evaluated", evaluated_cursor=2)
+            after_race = store.get_run("agy-ui", "bench-branch")
+            self.assertEqual(after_race["status"], "scanned")
+            self.assertEqual(after_race["evaluated_cursor"], 2)
+
+            # Mixed unindexed + indexed step_index=1 must monotonically advance max_step from 1 to 2
+            mixed_dir = fake_brain / "bench-mixed/.system_generated/logs"
+            mixed_dir.mkdir(parents=True)
+            mixed_tx = mixed_dir / "transcript.jsonl"
+            mixed_tx.write_text(
+                json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>/orchestrator 需求ID：71000099</USER_REQUEST>"}) + "\n",
+                encoding="utf-8",
+            )
+            scan_incremental(store, cfg, agy_ui_root=fake_brain, agy_cli_root=t / "empty", max_age_days=30)
+            m1 = store.get_run("agy-ui", "bench-mixed")
+            self.assertEqual(json.loads(m1["cursor_json"])["max_step"], 1)
+            store.mark_run_status("agy-ui", "bench-mixed", "evaluated", evaluated_cursor=1)
+
+            with mixed_tx.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>怎么构建这个分支 不构建test呢</USER_REQUEST>",
+                }, ensure_ascii=False) + "\n")
+            scan_incremental(store, cfg, agy_ui_root=fake_brain, agy_cli_root=t / "empty", max_age_days=30)
+            m2 = store.get_run("agy-ui", "bench-mixed")
+            self.assertEqual(json.loads(m2["cursor_json"])["max_step"], 2)
+            self.assertEqual(m2["status"], "scanned")
+
     @unittest.skipUnless(
         os.environ.get("FLYWHEEL_RUN_LIVE_REPLAY") == "1",
         "Opt-in live 30-day transcript replay benchmark (set FLYWHEEL_RUN_LIVE_REPLAY=1 to run)",

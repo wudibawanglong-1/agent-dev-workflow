@@ -329,32 +329,67 @@ class StateStore:
         *,
         status: Optional[str] = None,
         workflow_key: Optional[str] = None,
-        limit: int = 50,
+        exclude_ignored: bool = False,
+        limit: Optional[int] = 50,
     ) -> List[Dict[str, Any]]:
         clauses = ["origin = 'combat'"]
         params: List[Any] = []
         if status:
             clauses.append("status = ?")
             params.append(status)
+        if exclude_ignored:
+            clauses.append("status != 'ignored'")
         if workflow_key:
             clauses.append("workflow_key = ?")
             params.append(workflow_key)
-        sql = f"SELECT * FROM runs WHERE {' AND '.join(clauses)} ORDER BY ended_at DESC LIMIT ?"
-        params.append(limit)
+        sql = f"SELECT * FROM runs WHERE {' AND '.join(clauses)} ORDER BY ended_at DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         with self._conn() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def mark_run_status(self, source: str, source_id: str, status: str, *, evaluated_cursor: Optional[int] = None, retry_at: str = "") -> None:
+        ts = now_iso()
         with self._conn() as conn:
-            if evaluated_cursor is not None:
+            if evaluated_cursor is not None and status in ("evaluated", "failed_exhausted"):
+                # Atomic guard against concurrent scan race: if cursor.max_step already advanced
+                # beyond evaluated_cursor, preserve status='scanned' so new evidence is never swallowed.
                 conn.execute(
-                    "UPDATE runs SET status=?, evaluated_cursor=?, retry_at=?, updated_at=? WHERE source=? AND source_id=?",
-                    (status, evaluated_cursor, retry_at, now_iso(), source, source_id),
+                    """
+                    UPDATE runs
+                    SET status = CASE
+                            WHEN COALESCE(CAST(json_extract(cursor_json, '$.max_step') AS INTEGER), 0) > ? THEN 'scanned'
+                            ELSE ?
+                        END,
+                        evaluated_cursor = MAX(evaluated_cursor, ?),
+                        retry_at = CASE
+                            WHEN COALESCE(CAST(json_extract(cursor_json, '$.max_step') AS INTEGER), 0) > ? THEN ''
+                            ELSE ?
+                        END,
+                        updated_at = ?
+                    WHERE source = ? AND source_id = ?
+                    """,
+                    (
+                        evaluated_cursor,
+                        status,
+                        evaluated_cursor,
+                        evaluated_cursor,
+                        retry_at,
+                        ts,
+                        source,
+                        source_id,
+                    ),
+                )
+            elif evaluated_cursor is not None:
+                conn.execute(
+                    "UPDATE runs SET status=?, evaluated_cursor=MAX(evaluated_cursor, ?), retry_at=?, updated_at=? WHERE source=? AND source_id=?",
+                    (status, evaluated_cursor, retry_at, ts, source, source_id),
                 )
             else:
                 conn.execute(
                     "UPDATE runs SET status=?, retry_at=?, updated_at=? WHERE source=? AND source_id=?",
-                    (status, retry_at, now_iso(), source, source_id),
+                    (status, retry_at, ts, source, source_id),
                 )
 
     # --- Proposals ---

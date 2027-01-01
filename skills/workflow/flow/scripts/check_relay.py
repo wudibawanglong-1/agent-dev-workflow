@@ -19,6 +19,7 @@ FIELD_STATUS_RE = re.compile(r"\*\*状态\*\*[：:]\s*`([^`]+)`")
 FIELD_CKPT_RE = re.compile(r"\*\*checkpoint\*\*[：:]\s*`([^`]+)`", re.I)
 FIELD_RELAY_RE = re.compile(r"\*\*relay_id\*\*[：:]\s*`([^`]+)`", re.I)
 FIELD_SHA_RE = re.compile(r"\*\*已合入\s*SHA\*\*[：:]\s*`([^`]+)`", re.I)
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 EMPTY_SHA_VALUES = frozenset({"", "-", "none", "null", "n/a"})
 
 
@@ -77,6 +78,11 @@ def main() -> int:
     parser.add_argument("--relay-id", required=True, help="Expected relay_id for this invocation")
     parser.add_argument("--repo", default=None, help="Optional Git repo path for HEAD/dirty check")
     parser.add_argument("--prev-head", default=None, help="Optional HEAD SHA before this relay started")
+    parser.add_argument(
+        "--allow-no-code-progress",
+        action="store_true",
+        help="Explicitly trust DONE/CONTINUE when HEAD did not advance (after verifying non-code progress separately)",
+    )
     args = parser.parse_args()
 
     meta_path = Path(args.meta).expanduser()
@@ -133,50 +139,65 @@ def main() -> int:
                 dirty_count = len([ln for ln in porcelain.splitlines() if ln.strip()])
 
             if args.prev_head:
-                ok_prev, prev_head_full, err_prev = _resolve_commit_sha(repo, args.prev_head.strip())
-                if not ok_prev:
+                raw_prev = args.prev_head.strip()
+                if not HEX_SHA_RE.fullmatch(raw_prev):
                     git_ok = False
-                    git_errors.append(f"prev_head_resolve_failed:{err_prev}")
-                elif head_full:
-                    anc, err_anc = _is_ancestor(repo, prev_head_full, head_full)
-                    if anc is None:
+                    git_errors.append(f"prev_head_not_hex_sha:{raw_prev}")
+                    trust_blockers.append("prev_head_not_hex_sha")
+                else:
+                    ok_prev, prev_head_full, err_prev = _resolve_commit_sha(repo, raw_prev)
+                    if not ok_prev:
                         git_ok = False
-                        git_errors.append(f"prev_head_ancestry_failed:{err_anc}")
-                    else:
-                        prev_head_is_ancestor = anc
-                        head_advanced = (head_full != prev_head_full) and anc
-                        if not anc:
-                            trust_blockers.append("prev_head_not_ancestor_of_head")
+                        git_errors.append(f"prev_head_resolve_failed:{err_prev}")
+                    elif head_full:
+                        anc, err_anc = _is_ancestor(repo, prev_head_full, head_full)
+                        if anc is None:
+                            git_ok = False
+                            git_errors.append(f"prev_head_ancestry_failed:{err_anc}")
+                        else:
+                            prev_head_is_ancestor = anc
+                            head_advanced = (head_full != prev_head_full) and anc
+                            if not anc:
+                                trust_blockers.append("prev_head_not_ancestor_of_head")
 
             raw_merged = (state.get("merged_sha") or "").strip()
             has_merged_sha = raw_merged.lower() not in EMPTY_SHA_VALUES
             if has_merged_sha and head_full:
-                ok_m, merged_sha_full, err_m = _resolve_commit_sha(repo, raw_merged)
-                if not ok_m:
+                if not HEX_SHA_RE.fullmatch(raw_merged):
                     merged_sha_matches_head = False
                     merged_sha_is_ancestor = False
-                    git_errors.append(f"merged_sha_resolve_failed:{err_m}")
+                    git_errors.append(f"merged_sha_not_hex_sha:{raw_merged}")
                     if state_status in ("DONE", "CONTINUE"):
-                        trust_blockers.append("merged_sha_unresolvable")
+                        trust_blockers.append("merged_sha_not_hex_sha")
                 else:
-                    merged_sha_matches_head = merged_sha_full == head_full
-                    anc_m, err_anc_m = _is_ancestor(repo, merged_sha_full, head_full)
-                    if anc_m is None:
-                        git_ok = False
-                        git_errors.append(f"merged_sha_ancestry_failed:{err_anc_m}")
+                    ok_m, merged_sha_full, err_m = _resolve_commit_sha(repo, raw_merged)
+                    if not ok_m:
+                        merged_sha_matches_head = False
+                        merged_sha_is_ancestor = False
+                        git_errors.append(f"merged_sha_resolve_failed:{err_m}")
+                        if state_status in ("DONE", "CONTINUE"):
+                            trust_blockers.append("merged_sha_unresolvable")
                     else:
-                        merged_sha_is_ancestor = anc_m
-                    if not merged_sha_matches_head and state_status in ("DONE", "CONTINUE"):
-                        if merged_sha_is_ancestor:
-                            trust_blockers.append("merged_sha_lags_head")
+                        merged_sha_matches_head = merged_sha_full == head_full
+                        anc_m, err_anc_m = _is_ancestor(repo, merged_sha_full, head_full)
+                        if anc_m is None:
+                            git_ok = False
+                            git_errors.append(f"merged_sha_ancestry_failed:{err_anc_m}")
                         else:
-                            trust_blockers.append("merged_sha_diverged_from_head")
+                            merged_sha_is_ancestor = anc_m
+                        if not merged_sha_matches_head and state_status in ("DONE", "CONTINUE"):
+                            if merged_sha_is_ancestor:
+                                trust_blockers.append("merged_sha_lags_head")
+                            else:
+                                trust_blockers.append("merged_sha_diverged_from_head")
             elif not has_merged_sha and head_full and state_status == "DONE":
                 merged_sha_matches_head = False
                 trust_blockers.append("done_missing_merged_sha")
 
-            if state_status == "CONTINUE" and head_advanced is False:
+            if state_status in ("DONE", "CONTINUE") and head_advanced is False:
                 requires_non_code_progress_check = True
+                if not args.allow_no_code_progress:
+                    trust_blockers.append("no_code_progress_requires_verification")
 
         if not git_ok:
             trust_blockers.append("git_check_failed")

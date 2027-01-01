@@ -6,7 +6,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from flywheel.config import STATE_DIR, AppConfig, load_manifest
 from flywheel.notify import build_status_card
@@ -40,13 +40,29 @@ def _is_after(ts_a: str, ts_b: str) -> bool:
     return bool(ts_a and ts_b and ts_a > ts_b)
 
 
-def evaluate_watches(cfg: AppConfig, store: StateStore, *, dry_run: bool = False) -> List[Dict[str, Any]]:
+def evaluate_watches(
+    cfg: AppConfig,
+    store: StateStore,
+    *,
+    dry_run: bool = False,
+    runs_override: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     """Collect post-deployment combat runs for active watches and emit green/yellow/red/inconclusive verdicts."""
+    active_watches = store.list_watches(status="watching")
+    if not active_watches:
+        return []
+
     settled: List[Dict[str, Any]] = []
     now = now_iso()
-    combat_runs = store.list_runs(limit=300)
+    if runs_override is not None:
+        combat_runs = [
+            r for r in runs_override
+            if r.get("origin", "combat") == "combat" and r.get("status") != "ignored"
+        ]
+    else:
+        combat_runs = store.list_runs(exclude_ignored=True, limit=None)
 
-    for w in store.list_watches(status="watching"):
+    for w in active_watches:
         criteria = json.loads(w["criteria_json"] or "{}")
         orig_obs: List[Dict[str, Any]] = json.loads(w["observations_json"] or "[]")
         obs_by_key: Dict[str, Dict[str, Any]] = {}

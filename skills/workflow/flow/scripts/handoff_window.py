@@ -31,6 +31,10 @@ class PaginationIncompleteError(RuntimeError):
     """Raised when ListConversations cannot be exhausted before deciding whether to create."""
 
 
+class AmbiguousProjectIdentityError(RuntimeError):
+    """Raised when a matching deliverable tag has missing/ambiguous project identity."""
+
+
 @contextlib.contextmanager
 def _handoff_lock(project_id: str, deliverable_id: str, timeout_sec: float | None = None) -> Iterator[None]:
     """Serialize lookup-then-create per (project_id, deliverable_id) via local flock."""
@@ -94,23 +98,33 @@ def _build_title(deliverable_id: str, raw_title: str | None) -> str:
     return f"flow-{base}"
 
 
+def _extract_project_id(conv: dict[str, Any]) -> str:
+    meta = conv.get("metadata") or {}
+    ann = conv.get("annotations") or {}
+    return str(conv.get("projectId") or meta.get("projectId") or ann.get("projectId") or "").strip()
+
+
 def _conversation_matches_identity(
     conv: dict[str, Any],
     *,
     want_tags: set[str],
     project_id: str,
 ) -> bool:
-    """Match strictly by project + deliverable_id tags; never reuse solely by display title."""
+    """Match strictly by verified non-empty projectId + deliverable_id tags; never reuse by title."""
+    if not project_id:
+        return False
     meta = conv.get("metadata") or {}
     ann = conv.get("annotations") or {}
     conv_tags = set(meta.get("tags") or []) | set(ann.get("tags") or [])
     if not want_tags.issubset(conv_tags):
         return False
-    if project_id:
-        conv_proj = str(conv.get("projectId") or meta.get("projectId") or "").strip()
-        if conv_proj and conv_proj != project_id:
-            return False
-    return True
+    conv_proj = _extract_project_id(conv)
+    if not conv_proj:
+        raise AmbiguousProjectIdentityError(
+            f"Conversation {conv.get('id')!r} matches tags {sorted(want_tags)} but lacks projectId; "
+            f"refusing ambiguous automatic reuse or duplicate creation"
+        )
+    return conv_proj == project_id
 
 
 def _find_existing_conversation(
@@ -122,6 +136,10 @@ def _find_existing_conversation(
     page_size: int = DEFAULT_PAGE_SIZE,
     max_pages: int = DEFAULT_MAX_PAGES,
 ) -> dict[str, Any] | None:
+    if not project_id:
+        raise AmbiguousProjectIdentityError(
+            "Non-empty ANTIGRAVITY_PROJECT_ID is required to match existing delivery windows"
+        )
     page_token = ""
     seen_tokens: set[str] = set()
     pages = max(1, int(max_pages))
@@ -131,9 +149,8 @@ def _find_existing_conversation(
         list_payload: dict[str, Any] = {
             "pageSize": size,
             "includeArchived": False,
+            "projectId": project_id,
         }
-        if project_id:
-            list_payload["projectId"] = project_id
         if page_token:
             list_payload["pageToken"] = page_token
         listed = _call(addr, token, "ListConversations", list_payload)
@@ -198,6 +215,14 @@ def main() -> int:
             "fallback": prompt_text,
         }, ensure_ascii=False))
         return 3
+    if not project_id:
+        print(json.dumps({
+            "ok": False,
+            "reason": "project_id_missing",
+            "detail": "ANTIGRAVITY_PROJECT_ID is required to uniquely scope delivery windows",
+            "fallback": prompt_text,
+        }, ensure_ascii=False))
+        return 3
 
     try:
         with _handoff_lock(project_id, args.deliverable_id):
@@ -233,6 +258,14 @@ def main() -> int:
                 "model": args.model,
             }, ensure_ascii=False))
             return 0
+    except AmbiguousProjectIdentityError as exc:
+        print(json.dumps({
+            "ok": False,
+            "reason": "ambiguous_project_identity",
+            "detail": str(exc)[:300],
+            "fallback": prompt_text,
+        }, ensure_ascii=False))
+        return 1
     except PaginationIncompleteError as exc:
         print(json.dumps({
             "ok": False,

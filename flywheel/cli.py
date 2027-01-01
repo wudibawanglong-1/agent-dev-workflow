@@ -18,7 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from flywheel.config import AppConfig, HOME, ensure_state_dirs, load_config
-from flywheel.evaluate import CodexIsolatedEvaluator
+from flywheel.evaluate import CodexIsolatedEvaluator, EvalResult
 from flywheel.gitops import create_proposal_pr, create_revert_pr, sync_from_origin
 from flywheel.notify import (
     MAX_CARD_BYTES,
@@ -73,19 +73,71 @@ def _ts_gt(ts_a: str, ts_b: str) -> bool:
 
 
 def _daily_fingerprint(run: Dict) -> str:
+    """Proposal deduplication fingerprint (groups recurring pattern across sessions)."""
     sig = json.loads(run["signals_json"] or "{}")
     return hashlib.sha256(
         f"{run['stage']}:{','.join(sig.get('core_skills', []))}:{','.join(sig.get('flags', []))}".encode()
     ).hexdigest()[:16]
 
 
-def _pick_candidates(store: StateStore, cfg: AppConfig) -> List[Dict]:
+def _daily_retry_key(run: Dict) -> str:
+    """Per-session, per-cursor retry key so exhaustion never blocks unrelated sessions or new steps."""
+    max_step = int(json.loads(run.get("cursor_json") or "{}").get("max_step") or 0)
+    return f"{run['source']}:{run['source_id']}:{max_step}"
+
+
+def _merge_dry_run_runs(db_runs: List[Dict], scanned_records: List[Dict]) -> List[Dict]:
+    """Overlay in-memory dry-run scanned transcripts onto DB runs without writing SQLite."""
+    by_key: Dict[Tuple[str, str], Dict] = {
+        (str(r["source"]), str(r["source_id"])): dict(r) for r in db_runs
+    }
+    for rec in scanned_records:
+        key = (str(rec["source"]), str(rec["source_id"]))
+        prev = by_key.get(key)
+        if prev is None:
+            if rec.get("origin") == "combat":
+                by_key[key] = dict(rec)
+            continue
+        if prev.get("origin") == "evaluation" or rec.get("origin") == "evaluation":
+            by_key.pop(key, None)
+            continue
+        new_max = int(json.loads(rec.get("cursor_json") or "{}").get("max_step") or 0)
+        prev_eval_cursor = int(prev.get("evaluated_cursor") or 0)
+        merged = dict(rec)
+        merged["evaluated_cursor"] = prev_eval_cursor
+        if prev.get("status") in ("evaluated", "failed_exhausted") and new_max <= prev_eval_cursor:
+            merged["status"] = prev["status"]
+        by_key[key] = merged
+    return sorted(by_key.values(), key=lambda r: str(r.get("ended_at") or ""), reverse=True)
+
+
+def _safe_evaluate(evaluator: CodexIsolatedEvaluator, dossier: str) -> EvalResult:
+    try:
+        return evaluator.evaluate(dossier)
+    except Exception as exc:
+        return EvalResult(
+            ok=False,
+            failure_kind="evaluator_exception",
+            raw_error=f"{type(exc).__name__}:{exc}"[:400],
+        )
+
+
+def _pick_candidates(
+    store: StateStore,
+    cfg: AppConfig,
+    *,
+    runs_override: Optional[List[Dict]] = None,
+) -> List[Dict]:
     """Select settled high-signal combat runs that have not yet been evaluated."""
     settle_cutoff = (datetime.now(SGT) - timedelta(minutes=cfg.idle_settle_minutes)).isoformat(timespec="seconds")
     now = now_iso()
     candidates: List[Dict] = []
     for status in ("scanned", "retry"):
-        for r in store.list_runs(status=status, limit=100):
+        if runs_override is not None:
+            pool = [r for r in runs_override if r.get("status") == status][:100]
+        else:
+            pool = store.list_runs(status=status, limit=100)
+        for r in pool:
             if status == "retry" and r.get("retry_at") and _ts_gt(str(r["retry_at"]), now):
                 continue
             if r.get("ended_at") and _ts_gt(str(r["ended_at"]), settle_cutoff):
@@ -176,12 +228,26 @@ def cmd_tick(args: argparse.Namespace) -> int:
             print(json.dumps(summary, ensure_ascii=False))
             return 0
 
-        # 2. 0-Token incremental scan
-        stats = scan_incremental(store, cfg, max_age_days=args.days, dry_run=args.dry_run)
+        # 2. 0-Token incremental scan (collect in-memory records during --dry-run so planning sees fresh transcripts)
+        dry_scanned: List[Dict] = []
+        stats = (
+            scan_incremental(store, cfg, max_age_days=args.days, dry_run=True, out_records=dry_scanned)
+            if args.dry_run
+            else scan_incremental(store, cfg, max_age_days=args.days, dry_run=False)
+        )
         summary["scan"] = stats.__dict__
+        dry_runs: Optional[List[Dict]] = (
+            _merge_dry_run_runs(store.list_runs(exclude_ignored=False, limit=None), dry_scanned)
+            if args.dry_run
+            else None
+        )
 
         # 3. Asynchronous Watch verdicts (read-only in --dry-run; immediate Feishu card on RED)
-        settled = evaluate_watches(cfg, store, dry_run=args.dry_run)
+        settled = (
+            evaluate_watches(cfg, store, dry_run=True, runs_override=dry_runs)
+            if args.dry_run
+            else evaluate_watches(cfg, store, dry_run=False)
+        )
         summary["watches_settled"] = settled
         if not args.dry_run:
             for item in settled:
@@ -198,7 +264,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
 
         # 4. Daily isolated evaluation (strictly budget-capped; 0 tokens if no new candidates or --dry-run)
         if args.mode == "daily":
-            cands = _pick_candidates(store, cfg)
+            cands = _pick_candidates(store, cfg, runs_override=dry_runs)
             summary["candidates"] = len(cands)
             created_prs: List[str] = []
             if args.dry_run:
@@ -208,7 +274,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 for run in cands:
                     sig = json.loads(run["signals_json"] or "{}")
                     fp = _daily_fingerprint(run)
-                    block_reason = store.eval_failure_block_reason("daily", fp)
+                    retry_key = _daily_retry_key(run)
+                    block_reason = store.eval_failure_block_reason("daily", retry_key)
                     if store.active_or_cooling_proposal(fp):
                         action = "skip_active_or_cooling_proposal"
                     elif block_reason:
@@ -237,13 +304,14 @@ def cmd_tick(args: argparse.Namespace) -> int:
                 skipped_reasons: List[str] = []
                 for run in cands:
                     fp = _daily_fingerprint(run)
+                    retry_key = _daily_retry_key(run)
                     max_step = json.loads(run["cursor_json"] or "{}").get("max_step", 0)
                     if store.active_or_cooling_proposal(fp):
                         store.mark_run_status(run["source"], run["source_id"], "evaluated", evaluated_cursor=max_step)
                         continue
-                    fail_block = store.eval_failure_block_reason("daily", fp)
+                    fail_block = store.eval_failure_block_reason("daily", retry_key)
                     if fail_block:
-                        skipped_reasons.append(f"{fp}:{fail_block}")
+                        skipped_reasons.append(f"{retry_key}:{fail_block}")
                         if fail_block == "eval_retry_exhausted":
                             store.mark_run_status(run["source"], run["source_id"], "failed_exhausted", evaluated_cursor=max_step)
                         continue
@@ -252,11 +320,11 @@ def cmd_tick(args: argparse.Namespace) -> int:
                         break
 
                     dossier = render_dossier([run], redact=True, title=f"Daily Eval ({run['stage']})")
-                    store.consume_daily_eval_budget("daily", fp)
-                    ev = evaluator.evaluate(dossier)
+                    store.consume_daily_eval_budget("daily", retry_key)
+                    ev = _safe_evaluate(evaluator, dossier)
                     if not ev.ok:
                         fail_rec = store.record_eval_failure(
-                            "daily", fp, failure_kind=ev.failure_kind, error=ev.raw_error
+                            "daily", retry_key, failure_kind=ev.failure_kind, error=ev.raw_error
                         )
                         if fail_rec["exhausted"]:
                             store.mark_run_status(
@@ -267,7 +335,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
                                 run["source"], run["source_id"], "retry", retry_at=fail_rec["cooldown_until"]
                             )
                         continue
-                    store.clear_eval_failure("daily", fp)
+                    store.clear_eval_failure("daily", retry_key)
                     if ev.decision == "propose":
                         pid = store.next_proposal_id()
                         pr = create_proposal_pr(cfg, pid, ev, dry_run=False)
@@ -703,14 +771,18 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
                 metrics = {}
 
         # 1. 0-Token PR sync + immediate transcript scan + immediate Watch progression
+        dry_scanned: List[Dict] = []
         if args.dry_run:
             sync_status = "dry_run_skipped"
+            scan_stats = scan_incremental(store, cfg, max_age_days=14, dry_run=True, out_records=dry_scanned)
+            dry_runs = _merge_dry_run_runs(store.list_runs(exclude_ignored=False, limit=None), dry_scanned)
+            settled = evaluate_watches(cfg, store, dry_run=True, runs_override=dry_runs)
+            all_runs = [r for r in dry_runs if r.get("status") != "ignored"]
         else:
             sync_res = sync_from_origin(cfg, store)
             sync_status = sync_res.status
-        scan_stats = scan_incremental(store, cfg, max_age_days=14, dry_run=args.dry_run)
-        settled = evaluate_watches(cfg, store, dry_run=args.dry_run)
-        if not args.dry_run:
+            scan_stats = scan_incremental(store, cfg, max_age_days=14, dry_run=False)
+            settled = evaluate_watches(cfg, store, dry_run=False)
             for item in settled:
                 if item["status"] == "red" and args.deliver:
                     card = build_status_card(
@@ -722,8 +794,8 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
                         ref=item["proposal_id"],
                     )
                     send_personal_card(cfg, card, f"watch-red:{item['proposal_id']}", dry_run=False)
+            all_runs = store.list_runs(exclude_ignored=True, limit=300)
 
-        all_runs = store.list_runs(limit=300)
         branches = tuple(b.strip() for b in (args.branch or []) if b and b.strip())
         matched = _match_deliverable_runs(all_runs, deliverable_id, req_id=args.req_id, branches=branches)
         fresh_runs = [r for r in matched if r.get("status") in {"scanned", "retry"}]
@@ -785,7 +857,8 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
             print(json.dumps(out, ensure_ascii=False))
             return 0
 
-        if not args.force and store.get_daily_eval_count() >= cfg.max_daily_roots:
+        # Enforce global daily spend cap unconditionally (even with --force).
+        if store.get_daily_eval_count() >= cfg.max_daily_roots:
             out["skipped_eval"] = "daily_eval_budget_exhausted"
             print(json.dumps(out, ensure_ascii=False))
             return 0
@@ -813,7 +886,7 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
 
         store.consume_daily_eval_budget("post_flow", dedup_hash)
         evaluator = CodexIsolatedEvaluator(cfg, store)
-        ev = evaluator.evaluate(full_dossier)
+        ev = _safe_evaluate(evaluator, full_dossier)
         out["eval_ok"] = ev.ok
         out["decision"] = ev.decision
         if not ev.ok:

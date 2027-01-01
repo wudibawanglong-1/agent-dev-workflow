@@ -52,6 +52,44 @@ class PartialWriteError(RuntimeError):
     """Raised when a multi-step document mutation leaves partial state; must not fall back silently."""
 
 
+class PrdFallbackAllowedError(RuntimeError):
+    """Raised strictly for pre-mutation read-only/permission/layout refusals safe to route to fallback_doc."""
+
+
+READONLY_PERMISSION_MARKERS = (
+    "permission",
+    "forbidden",
+    "no permission",
+    "readonly",
+    "read-only",
+    "access denied",
+    "unauthorized",
+    "403",
+    "99991672",
+    "1770032",
+    "1770003",
+)
+
+
+def _is_readonly_permission_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in READONLY_PERMISSION_MARKERS)
+
+
+def _sleep_bounded(seconds: float) -> None:
+    """Sleep up to `seconds`, honoring any active overall operation deadline."""
+    if seconds <= 0:
+        return
+    if _ACTIVE_LARK_DEADLINE is not None:
+        remaining = _ACTIVE_LARK_DEADLINE - time.monotonic()
+        if remaining <= 0:
+            raise LarkTimeoutError("lark-cli operation deadline exceeded")
+        if remaining <= seconds:
+            time.sleep(remaining)
+            raise LarkTimeoutError("lark-cli operation deadline exceeded")
+    time.sleep(seconds)
+
+
 @contextlib.contextmanager
 def lark_timeout_budget(
     call_timeout: float | None = None,
@@ -98,6 +136,10 @@ def _deliverable_lock(deliverable_id: str, timeout_sec: float | None = None) -> 
     lock_path = lock_dir / f"deliverable-{digest}.lock"
     wait_limit = DEFAULT_LOCK_TIMEOUT_SEC if timeout_sec is None else float(timeout_sec)
     deadline = time.monotonic() + max(0.0, wait_limit)
+    bounded_by_lark_deadline = False
+    if _ACTIVE_LARK_DEADLINE is not None and _ACTIVE_LARK_DEADLINE < deadline:
+        deadline = _ACTIVE_LARK_DEADLINE
+        bounded_by_lark_deadline = True
     fh = lock_path.open("a+", encoding="utf-8")
     acquired = False
     try:
@@ -107,11 +149,16 @@ def _deliverable_lock(deliverable_id: str, timeout_sec: float | None = None) -> 
                 acquired = True
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if bounded_by_lark_deadline:
+                        raise LarkTimeoutError(
+                            f"Operation deadline exceeded waiting for deliverable lock: {deliverable_id}"
+                        )
                     raise TimeoutError(
                         f"Timed out waiting {wait_limit:.1f}s for deliverable lock: {deliverable_id}"
                     )
-                time.sleep(0.05)
+                time.sleep(min(0.05, remaining))
         yield
     finally:
         if acquired:
@@ -151,8 +198,9 @@ def _run_lark(
             timeout=eff_timeout,
         )
     except subprocess.TimeoutExpired as exc:
+        cmd_tag = " ".join(args[:2])
         raise LarkTimeoutError(
-            f"lark-cli timed out after {eff_timeout:.1f}s: {' '.join(args[:4])}"
+            f"lark-cli timed out after {eff_timeout:.1f}s: {cmd_tag}"
         ) from exc
     raw = proc.stdout.strip()
     if not raw:
@@ -160,13 +208,16 @@ def _run_lark(
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Invalid JSON from lark-cli: {raw[:300]}") from exc
-    if not data.get("ok"):
+        raise RuntimeError(f"Invalid JSON from lark-cli (rc={proc.returncode}): {raw[:300]}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Unexpected JSON payload from lark-cli (rc={proc.returncode}): {raw[:300]}")
+    if not data.get("ok") or proc.returncode != 0:
         err_blob = json.dumps(data, ensure_ascii=False)
         if retry_1254291 and "1254291" in err_blob:
-            time.sleep(0.8)
+            _sleep_bounded(0.8)
             return _run_lark(args, retry_1254291=False, input_text=input_text, timeout=timeout)
-        raise RuntimeError(f"lark-cli error: {err_blob[:400]}")
+        detail = err_blob if not data.get("ok") else (proc.stderr.strip() or err_blob)
+        raise RuntimeError(f"lark-cli error (rc={proc.returncode}): {detail[:400]}")
     return data
 
 
@@ -483,7 +534,7 @@ def _write_workspace_source_index(
     return {"written": True, "target": workspace_url}
 
 
-def _find_heading_and_is_last(doc_url: str, heading_text: str) -> tuple[str | None, bool]:
+def _find_all_heading_ids(doc_url: str, heading_text: str) -> list[tuple[str, bool]]:
     res = _run_lark([
         "docs", "+fetch", "--doc", doc_url,
         "--scope", "outline", "--max-depth", "2",
@@ -491,11 +542,19 @@ def _find_heading_and_is_last(doc_url: str, heading_text: str) -> tuple[str | No
     ])
     xml_out = str(((res.get("data") or {}).get("document") or {}).get("content") or "")
     matches = list(re.finditer(r'<(h[12])\s+id="([^"]+)"[^>]*>(.*?)</\1>', xml_out, re.S))
+    found: list[tuple[str, bool]] = []
     for idx, m in enumerate(matches):
         plain = re.sub(r"<[^>]+>", "", m.group(3)).strip()
         if plain == heading_text:
-            return m.group(2), (idx == len(matches) - 1)
-    return None, True
+            found.append((m.group(2), idx == len(matches) - 1))
+    return found
+
+
+def _find_heading_and_is_last(doc_url: str, heading_text: str) -> tuple[str | None, bool]:
+    found = _find_all_heading_ids(doc_url, heading_text)
+    if not found:
+        return None, True
+    return found[0]
 
 
 def _section_top_block_range(doc_url: str, start_id: str) -> tuple[str, str] | None:
@@ -512,10 +571,11 @@ def _section_top_block_range(doc_url: str, start_id: str) -> tuple[str, str] | N
     try:
         root = ET.fromstring(frag)
     except ET.ParseError:
-        return (start_id, start_id)
+        # Fail closed on malformed XML so we never orphan section body blocks by deleting only start_id.
+        return None
     ids = [child.attrib["id"] for child in root if child.attrib.get("id")]
     if not ids:
-        return (start_id, start_id)
+        return None
     return (ids[0], ids[-1])
 
 
@@ -525,24 +585,53 @@ def _upsert_alignment_section(doc_url: str, heading_text: str, body_md: str) -> 
 
     h_id, is_last = _find_heading_and_is_last(doc_url, heading_text)
     if h_id is None:
-        _run_lark(
-            ["docs", "+update", "--doc", doc_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
-            input_text=md_payload,
-        )
+        try:
+            _run_lark(
+                ["docs", "+update", "--doc", doc_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
+                input_text=md_payload,
+            )
+        except LarkTimeoutError:
+            raise
+        except Exception as exc:
+            if _is_readonly_permission_error(exc):
+                raise PrdFallbackAllowedError(str(exc)) from exc
+            raise
         return {"action": "appended", "target": doc_url, "heading": heading_text}
 
     if not is_last:
-        raise RuntimeError(f"Alignment heading {heading_text!r} exists but is not the last chapter; refusing to overwrite neighboring chapters")
+        raise PrdFallbackAllowedError(
+            f"Alignment heading {heading_text!r} exists but is not the last chapter; refusing to overwrite neighboring chapters"
+        )
 
     rng = _section_top_block_range(doc_url, h_id)
     if rng is None:
         raise RuntimeError(f"Cannot resolve block range for existing alignment heading {heading_text!r}")
 
     # Append new section BEFORE deleting the previous section so an append failure never deletes PRD history.
-    _run_lark(
-        ["docs", "+update", "--doc", doc_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
-        input_text=md_payload,
-    )
+    try:
+        _run_lark(
+            ["docs", "+update", "--doc", doc_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
+            input_text=md_payload,
+        )
+    except LarkTimeoutError:
+        raise
+    except Exception as exc:
+        if _is_readonly_permission_error(exc):
+            raise PrdFallbackAllowedError(str(exc)) from exc
+        raise
+
+    # Verify the appended replacement heading actually landed before removing the old chapter.
+    try:
+        after_headings = _find_all_heading_ids(doc_url, heading_text)
+    except Exception as exc:
+        raise PartialWriteError(
+            f"Appended replacement section {heading_text!r} to {doc_url} but failed to verify readback before deleting old blocks: {exc}"
+        ) from exc
+    if not any(hid != h_id for hid, _ in after_headings):
+        raise PartialWriteError(
+            f"Post-append verification did not observe a new {heading_text!r} heading in {doc_url}; "
+            f"refusing to delete previous blocks ({rng[0]}..{rng[1]})"
+        )
 
     first_id, last_id = rng
     try:
@@ -636,10 +725,8 @@ def cmd_sync_decisions(args: argparse.Namespace) -> int:
         res = _upsert_alignment_section(target_doc, heading, body_md)
         print(json.dumps({"ok": True, "written_to": "prd", **res}, ensure_ascii=False))
         return 0
-    except (PartialWriteError, LarkTimeoutError):
-        # Never mask partial writes or ambiguous write timeouts as ordinary read-only fallback.
-        raise
-    except Exception as exc:
+    except PrdFallbackAllowedError as exc:
+        # Fallback ONLY for confirmed pre-mutation read-only/permission or non-last-chapter refusals.
         fb = _strip_md_link(args.fallback_doc) if args.fallback_doc else None
         if not fb:
             raise
@@ -745,6 +832,24 @@ def _compute_patch_fields(
     return fields
 
 
+def _normalize_date_for_compare(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        ts = float(val) / 1000.0 if abs(float(val)) > 1e11 else float(val)
+        return dt.datetime.fromtimestamp(ts, tz=dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.isdigit() and len(s) >= 10:
+        ts = float(s) / 1000.0 if len(s) >= 13 else float(s)
+        return dt.datetime.fromtimestamp(ts, tz=dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
+    m = re.search(r"(\d{4})[-/](\d{2})[-/](\d{2})", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return s
+
+
 def _verify_patch_readback(updated: dict[str, Any] | None, fields: dict[str, Any]) -> bool:
     if not updated:
         return False
@@ -758,7 +863,9 @@ def _verify_patch_readback(updated: dict[str, Any] | None, fields: dict[str, Any
             if str(actual or "").strip() != str(expected or "").strip():
                 return False
         elif key in ("提测日期", "上线日期"):
-            if expected and not actual:
+            want_date = _normalize_date_for_compare(expected)
+            got_date = _normalize_date_for_compare(actual)
+            if want_date != got_date:
                 return False
     return True
 
@@ -797,7 +904,7 @@ def cmd_patch(args: argparse.Namespace) -> int:
                     "--json", payload,
                 ], retry_1254291=False)
             except LarkTimeoutError as exc:
-                # Reconcile remote state before deciding whether to retry after a write timeout.
+                # Reconcile remote state once; fail closed if unconfirmed to prevent an overlapping late write clobber.
                 reconciled = _get_record(cfg, args.deliverable_id)
                 if _verify_patch_readback(reconciled, fields):
                     print(json.dumps({
@@ -808,15 +915,14 @@ def cmd_patch(args: argparse.Namespace) -> int:
                         "record": reconciled,
                     }, ensure_ascii=False))
                     return 0
-                last_err = exc
-                if attempt < PATCH_MAX_ATTEMPTS:
-                    time.sleep(0.3 * attempt)
-                    continue
-                raise
+                raise LarkTimeoutError(
+                    f"Write timed out and remote readback did not confirm patch for {args.deliverable_id}; "
+                    f"refusing automatic retry to avoid overlapping clobber ({exc})"
+                ) from exc
             except RuntimeError as exc:
                 if "1254291" in str(exc) and attempt < PATCH_MAX_ATTEMPTS:
                     last_err = exc
-                    time.sleep(0.4 * attempt)
+                    _sleep_bounded(0.4 * attempt)
                     continue
                 raise
 
@@ -835,7 +941,7 @@ def cmd_patch(args: argparse.Namespace) -> int:
                 f"(fields={sorted(fields.keys())})"
             )
             if attempt < PATCH_MAX_ATTEMPTS:
-                time.sleep(0.3 * attempt)
+                _sleep_bounded(0.3 * attempt)
                 continue
 
         raise last_err or RuntimeError(f"Patch failed after {PATCH_MAX_ATTEMPTS} attempts: {args.deliverable_id}")
@@ -940,10 +1046,7 @@ def _resolve_local_repo(repo_name: str, search_roots: list[Path]) -> Path | None
 
 
 def _fetch_latest_doc_rev(doc_url: str) -> str | None:
-    try:
-        res = _run_lark(["docs", "+fetch", "--doc", doc_url, "--scope", "outline", "--max-depth", "1"])
-    except Exception:
-        return None
+    res = _run_lark(["docs", "+fetch", "--doc", doc_url, "--scope", "outline", "--max-depth", "1"])
     data = res.get("data") or {}
     rev = data.get("revision_id")
     if rev is None and isinstance(data.get("document"), dict):
@@ -1012,9 +1115,17 @@ def _reconcile_record(
     if check_rev and rec.get("impl_ref"):
         for m in IMPL_REV_RE.finditer(str(rec["impl_ref"])):
             doc_url, locked_rev = m.group(1), m.group(2)
-            latest_rev = _fetch_latest_doc_rev(doc_url)
-            if latest_rev and latest_rev != locked_rev:
-                signals.append(f"IMPL_REV_DRIFT({locked_rev}->{latest_rev})")
+            try:
+                latest_rev = _fetch_latest_doc_rev(doc_url)
+            except LarkTimeoutError:
+                signals.append(f"IMPL_REV_CHECK_TIMEOUT(locked={locked_rev})")
+            except Exception:
+                signals.append(f"IMPL_REV_CHECK_FAILED(locked={locked_rev})")
+            else:
+                if latest_rev is None:
+                    signals.append(f"IMPL_REV_CHECK_MISSING(locked={locked_rev})")
+                elif latest_rev != locked_rev:
+                    signals.append(f"IMPL_REV_DRIFT({locked_rev}->{latest_rev})")
 
     non_release_signals = [s for s in signals if not s.startswith("RELEASE_BLOCKER(")]
     if exec_b:

@@ -130,6 +130,53 @@ class TestBatch3WatchAndWeekly(unittest.TestCase):
             self.assertEqual(by_id["FW-MASK"]["status"], "red")
             self.assertEqual(by_id["FW-TZ"]["status"], "red")
 
+    def test_watch_excludes_ignored_runs_and_scans_beyond_300_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg = AppConfig(repo_root=REPO_ROOT, state_dir=t / "state", db_path=t / "state/state.sqlite")
+            store = StateStore(cfg.db_path)
+
+            # 1) AGENTS.md watch must NOT settle green on status='ignored' runs
+            store.upsert_watch({
+                "proposal_id": "FW-AGENTS", "target": "AGENTS.md", "effective_sha": "aaa",
+                "criteria": {"root_cause": "shared_branch_ci_violation"}, "required_samples": 1,
+                "observations": [], "deadline": "2099-01-01T00:00:00+08:00", "status": "watching",
+                "created_at": "2026-12-26T00:00:00+08:00",
+            })
+            store.upsert_run({
+                "source": "agy-ui", "source_id": "ign-1", "origin": "combat",
+                "workflow_key": "demand:30000001", "stage": "",
+                "ended_at": "2026-12-27T10:00:00+08:00", "status": "ignored",
+                "signals": {},
+            })
+            self.assertEqual(evaluate_watches(cfg, store), [])
+            self.assertEqual(store.list_watches(status="watching")[0]["proposal_id"], "FW-AGENTS")
+
+            # 2) Older post-deploy regression buried behind >310 newer runs must still turn RED (no 300-row cap)
+            store.upsert_watch({
+                "proposal_id": "FW-350", "target": "review-loop", "effective_sha": "bbb",
+                "criteria": {"root_cause": "review_baseline_pollution"}, "required_samples": 3,
+                "observations": [], "deadline": "2099-01-01T00:00:00+08:00", "status": "watching",
+                "created_at": "2026-12-26T00:00:00+08:00",
+            })
+            store.upsert_run({
+                "source": "agy-ui", "source_id": "old-regression", "origin": "combat",
+                "workflow_key": "demand:40000000", "stage": "Review",
+                "ended_at": "2026-12-26T01:00:00+08:00", "status": "scanned",
+                "signals": {"core_skills": ["review-loop"], "flags": ["review_baseline_pollution"]},
+            })
+            for i in range(310):
+                store.upsert_run({
+                    "source": "agy-ui", "source_id": f"filler-{i}", "origin": "combat",
+                    "workflow_key": f"demand:4000{i:04d}", "stage": "Implementation",
+                    "ended_at": f"2026-12-28T00:{i // 60:02d}:{i % 60:02d}+08:00", "status": "evaluated",
+                    "signals": {"core_skills": ["orchestrator"], "flags": []},
+                })
+
+            settled2 = evaluate_watches(cfg, store)
+            by_id2 = {s["proposal_id"]: s["status"] for s in settled2}
+            self.assertEqual(by_id2.get("FW-350"), "red")
+
     def test_weekly_digest_renders_valid_card_from_sqlite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

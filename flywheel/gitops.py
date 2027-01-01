@@ -139,7 +139,12 @@ def create_proposal_pr(
         _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
         shutil.rmtree(wt, ignore_errors=True)
 
-    add_res = _run(["git", "worktree", "add", "-B", branch, str(wt), base_sha], cwd=repo)
+    add_cmd = (
+        ["git", "worktree", "add", "--detach", str(wt), base_sha]
+        if dry_run
+        else ["git", "worktree", "add", "-B", branch, str(wt), base_sha]
+    )
+    add_res = _run(add_cmd, cwd=repo)
     if add_res.returncode != 0:
         return PatchResult(ok=False, status="error", base_sha=base_sha, detail=add_res.stderr[:240])
 
@@ -207,8 +212,6 @@ def create_proposal_pr(
         )
     finally:
         _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
-        if dry_run:
-            _run(["git", "branch", "-D", branch], cwd=repo)
 
 
 def sync_from_origin(cfg: AppConfig, store: StateStore, *, dry_run: bool = False) -> SyncResult:
@@ -318,7 +321,12 @@ def create_revert_pr(cfg: AppConfig, store: StateStore, proposal_id: str, *, dry
         _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
         shutil.rmtree(wt, ignore_errors=True)
 
-    add_res = _run(["git", "worktree", "add", "-B", branch, str(wt), origin_sha], cwd=repo)
+    add_cmd = (
+        ["git", "worktree", "add", "--detach", str(wt), origin_sha]
+        if dry_run
+        else ["git", "worktree", "add", "-B", branch, str(wt), origin_sha]
+    )
+    add_res = _run(add_cmd, cwd=repo)
     if add_res.returncode != 0:
         return PatchResult(ok=False, status="error", detail=add_res.stderr[:240])
 
@@ -351,5 +359,3 @@ def create_revert_pr(cfg: AppConfig, store: StateStore, proposal_id: str, *, dry
         return PatchResult(ok=True, status="pr_open", branch=branch, pr_number=pr_num, pr_url=pr_url)
     finally:
         _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
-        if dry_run:
-            _run(["git", "branch", "-D", branch], cwd=repo)
