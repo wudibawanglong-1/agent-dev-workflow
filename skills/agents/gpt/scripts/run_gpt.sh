@@ -190,8 +190,9 @@ if [[ "$skip_hook" == "auto" ]]; then
   fi
 fi
 
-# Always reset inherited Java Hook env vars before applying explicit flags.
-env_args=(-u SKIP_JAVA_QUALITY_HOOK -u JAVA_QUALITY_HOOK_FILES -u JAVA_QUALITY_HOOK_FILES_FILE)
+# Always reset inherited Java Hook env vars before applying explicit flags,
+# and suppress global Caveman SessionStart style injection in headless delegation runs.
+env_args=(-u SKIP_JAVA_QUALITY_HOOK -u JAVA_QUALITY_HOOK_FILES -u JAVA_QUALITY_HOOK_FILES_FILE CAVEMAN_DEFAULT_MODE="${GPT_CAVEMAN_MODE:-off}")
 [[ "$skip_hook" == "1" ]] && env_args+=(SKIP_JAVA_QUALITY_HOOK=1)
 [[ -n "$hook_files" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES="$hook_files")
 [[ -n "$hook_files_file" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES_FILE="$hook_files_file")
@@ -323,6 +324,7 @@ end_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
 
 python3 - "$out_dir" "$rc" "$model" "$effort" "$effective_sandbox" "$run_cwd" "$worktree_dir" "$worktree_branch" "$worktree_base_sha" "$skip_hook" "$resume_id" "$start_ts" "$end_ts" "$tag" "$prompt_path" <<'PY'
 import json
+import os
 import re
 import sys
 from pathlib import Path

@@ -199,6 +199,9 @@ def run_codex_review(
         cmd.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
     cmd.append("-")
 
+    codex_env = _build_hook_env(skip_java_hook=True)
+    codex_env["CAVEMAN_DEFAULT_MODE"] = os.environ.get("GPT_CAVEMAN_MODE", "off")
+
     try:
         proc = subprocess.run(
             cmd,
@@ -206,7 +209,7 @@ def run_codex_review(
             text=True,
             capture_output=True,
             cwd=str(repo_dir),
-            env=_build_hook_env(skip_java_hook=True),
+            env=codex_env,
             timeout=timeout_sec,
         )
         duration = time.monotonic() - start
