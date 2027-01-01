@@ -41,6 +41,13 @@ class TestBatch2EvaluatorAndNotify(unittest.TestCase):
         self.assertFalse(non_obj.ok)
         self.assertEqual(non_obj.failure_kind, "schema_error")
 
+        # Array of objects MUST NOT be sliced into its inner object and bypass dict check!
+        arr_of_obj = parse_eval_json(
+            '[{"decision":"propose","target":"x","edits":[{"path":"a","find":"b","replace":"c"}],"new_files":[]}]'
+        )
+        self.assertFalse(arr_of_obj.ok)
+        self.assertEqual(arr_of_obj.failure_kind, "schema_error")
+
     def test_isolated_codex_env_redirects_all_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -214,6 +221,14 @@ class TestBatch2GitOpsSafety(unittest.TestCase):
                 "root_cause": "test", "hypothesis": "h", "merged_sha": merged_sha, "status": "merged",
             })
 
+            # Pre-create dirty files inside deterministic worktree paths to ensure dry_run NEVER wipes them
+            det_prop_wt = cfg.state_dir / "worktrees" / "FW-0099"
+            det_rev_wt = cfg.state_dir / "worktrees" / "revert-FW-0099"
+            det_prop_wt.mkdir(parents=True)
+            det_rev_wt.mkdir(parents=True)
+            (det_prop_wt / "uncommitted.txt").write_text("prop dirty\n", encoding="utf-8")
+            (det_rev_wt / "uncommitted.txt").write_text("rev dirty\n", encoding="utf-8")
+
             res = create_revert_pr(cfg, store, "FW-0099", dry_run=True)
             self.assertTrue(res.ok, res.detail)
             after_sha = subprocess.run(
@@ -221,6 +236,17 @@ class TestBatch2GitOpsSafety(unittest.TestCase):
                 check=True, capture_output=True, text=True,
             ).stdout.strip()
             self.assertEqual(after_sha, keep_sha)
+            self.assertEqual((det_rev_wt / "uncommitted.txt").read_text(encoding="utf-8"), "rev dirty\n")
+
+            ev_p = EvalResult(
+                ok=True, decision="propose", target="small", root_cause="fix_rule", fix_layer="L4",
+                summary="tighten rule1", hypothesis="better", counter_risk="none",
+                primary_metric="m1", guardrail_metric="m2",
+                edits=[{"path": "skills/core/small/SKILL.md", "find": "rule1", "replace": "rule1-tight"}],
+            )
+            res_p = create_proposal_pr(cfg, "FW-0099", ev_p, dry_run=True)
+            self.assertTrue(res_p.ok, res_p.detail)
+            self.assertEqual((det_prop_wt / "uncommitted.txt").read_text(encoding="utf-8"), "prop dirty\n")
 
 
 class TestBatch2DryRunDivergedAndRetryCaps(unittest.TestCase):

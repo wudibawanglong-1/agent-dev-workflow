@@ -538,6 +538,22 @@ class TestCheckRelayVerifier(unittest.TestCase):
             self.assertTrue(res_good["merged_sha_matches_head"])
             self.assertTrue(res_good["safe_to_trust_state"])
 
+            # CONTINUE with missing merged_sha ("-") while head_advanced=True -> untrusted!
+            state.write_text(
+                "**状态**：`CONTINUE`\n**checkpoint**：`FINAL`\n**relay_id**：`r-1`\n**已合入 SHA**：`-`\n",
+                encoding="utf-8",
+            )
+            proc_cont_missing = subprocess.run(
+                [sys.executable, str(script), "--meta", str(meta), "--state", str(state),
+                 "--relay-id", "r-1", "--repo", str(repo), "--prev-head", sha1_short],
+                capture_output=True, text=True, check=True,
+            )
+            res_cont_missing = json.loads(proc_cont_missing.stdout)
+            self.assertTrue(res_cont_missing["head_advanced"])
+            self.assertFalse(res_cont_missing["safe_to_trust_state"])
+            self.assertTrue(res_cont_missing["stale_continue"])
+            self.assertIn("continue_missing_merged_sha_after_head_advance", res_cont_missing["trust_blockers"])
+
             # 3) Non-git directory -> dirty_files_count must be None (NEVER 0) and safe_to_trust_state=False
             bad_dir = t / "not-a-repo"
             bad_dir.mkdir()
@@ -887,16 +903,32 @@ class TestFlowFeishuPrdAndDecisions(unittest.TestCase):
                 flow_feishu.cmd_sync_decisions(ns)
             self.assertNotIn("block_delete:https://wiki.example.test/wiki/prd2", ops)
 
-            # Case 2: Generic non-permission append failure (500) -> MUST NOT fall back with ok=True
+            # Case 2: Generic non-permission append failure (500, even with "403" in request_id) -> MUST NOT fall back
             def fake_generic_fail(args: list[str], retry_1254291: bool = True, input_text: str | None = None) -> dict:
                 if "+fetch" in args and "outline" in args:
                     return {"ok": True, "data": {"document": {"content": '<outline><h2 id="h_bg">背景</h2></outline>'}}}
                 if "+update" in args and "append" in args:
-                    raise RuntimeError("internal server error 500")
+                    raise RuntimeError("internal server error 500 request_id=req_403912")
                 return {"ok": True, "data": {}}
 
             with mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_generic_fail), mock.patch("sys.stdout"):
                 with self.assertRaisesRegex(RuntimeError, "500"):
+                    flow_feishu.cmd_sync_decisions(ns)
+
+            # Case 2b: Duplicate existing alignment headings -> PartialWriteError (NEVER silent fallback ok=True)
+            def fake_dup_headings(args: list[str], retry_1254291: bool = True, input_text: str | None = None) -> dict:
+                if "+fetch" in args and "outline" in args:
+                    xml = (
+                        '<outline>'
+                        '<h2 id="h_align_1">需求澄清与对齐记录（d-2）</h2>'
+                        '<h2 id="h_align_2">需求澄清与对齐记录（d-2）</h2>'
+                        '</outline>'
+                    )
+                    return {"ok": True, "data": {"document": {"content": xml}}}
+                raise AssertionError(f"Should not mutate when duplicate headings exist: {args}")
+
+            with mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_dup_headings), mock.patch("sys.stdout"):
+                with self.assertRaises(flow_feishu.PartialWriteError):
                     flow_feishu.cmd_sync_decisions(ns)
 
             # Case 3: Malformed section XML -> _section_top_block_range fails closed (None), refusing orphan delete
@@ -979,11 +1011,12 @@ class TestFlowFeishuPrdAndDecisions(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "rc=2"):
                 flow_feishu._run_lark(["base", "+record-list"])
 
-        # 3) flow_metrics.py sync --dry-run MUST NOT call +table-create or mutate feishu.json
+        # 3) flow_metrics.py sync --dry-run MUST NOT call +table-create, mutate feishu.json, or migrate/write orch-metrics SQLite
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "feishu.json"
             orig_cfg = json.dumps({"base_token": "b", "table_id": "t"})
             cfg_path.write_text(orig_cfg, encoding="utf-8")
+            missing_orch_db = Path(tmp) / "does-not-exist-orch.sqlite"
             seen_cmds: list[list[str]] = []
 
             def fake_metrics_lark(args: list[str], retry_1254291: bool = True) -> dict:
@@ -994,7 +1027,11 @@ class TestFlowFeishuPrdAndDecisions(unittest.TestCase):
                     return {"ok": True, "data": {"fields": [], "data": [], "record_id_list": []}}
                 raise AssertionError(f"Unexpected mutating call during --dry-run: {args}")
 
-            with mock.patch.dict("os.environ", {"FLOW_CONFIG": str(cfg_path)}, clear=False), \
+            with mock.patch.dict(
+                "os.environ",
+                {"FLOW_CONFIG": str(cfg_path), "ORCH_METRICS_DB": str(missing_orch_db)},
+                clear=False,
+            ), \
                  mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_metrics_lark), \
                  mock.patch.object(sys, "argv", ["flow_metrics.py", "sync", "req-dry-m", "--stage", "TESTING", "--dry-run"]):
                 import io
@@ -1004,6 +1041,7 @@ class TestFlowFeishuPrdAndDecisions(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertFalse(any("+table-create" in c for c in seen_cmds))
                 self.assertEqual(cfg_path.read_text(encoding="utf-8"), orig_cfg)
+                self.assertFalse(missing_orch_db.exists())
                 payload = json.loads(buf.getvalue())
                 self.assertTrue(payload["dry_run"])
                 self.assertFalse(payload["table_found"])

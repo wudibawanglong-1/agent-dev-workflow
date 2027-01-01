@@ -64,16 +64,17 @@ READONLY_PERMISSION_MARKERS = (
     "read-only",
     "access denied",
     "unauthorized",
-    "403",
     "99991672",
     "1770032",
     "1770003",
 )
+HTTP_403_RE = re.compile(r"\b(?:http\s*403|status(?:\s*code)?\s*[:=]?\s*403|code\s*[:=]?\s*403)\b", re.I)
 
 
 def _is_readonly_permission_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return any(marker in msg for marker in READONLY_PERMISSION_MARKERS)
+    msg = str(exc)
+    msg_l = msg.lower()
+    return any(marker in msg_l for marker in READONLY_PERMISSION_MARKERS) or bool(HTTP_403_RE.search(msg))
 
 
 def _sleep_bounded(seconds: float) -> None:
@@ -583,7 +584,13 @@ def _upsert_alignment_section(doc_url: str, heading_text: str, body_md: str) -> 
     clean_body = re.sub(r"^#{1,3}\s+.*\n+", "", body_md.strip(), count=1) if body_md.strip().startswith(f"## {heading_text}") else body_md.strip()
     md_payload = f"## {heading_text}\n\n{clean_body}\n"
 
-    h_id, is_last = _find_heading_and_is_last(doc_url, heading_text)
+    all_matches = _find_all_heading_ids(doc_url, heading_text)
+    if len(all_matches) > 1:
+        raise PartialWriteError(
+            f"Duplicate alignment headings {heading_text!r} found in {doc_url} (count={len(all_matches)}); "
+            f"refusing overwrite or silent fallback"
+        )
+    h_id, is_last = all_matches[0] if all_matches else (None, True)
     if h_id is None:
         try:
             _run_lark(

@@ -332,7 +332,11 @@ def cmd_tick(args: argparse.Namespace) -> int:
                             )
                         else:
                             store.mark_run_status(
-                                run["source"], run["source_id"], "retry", retry_at=fail_rec["cooldown_until"]
+                                run["source"],
+                                run["source_id"],
+                                "retry",
+                                retry_at=fail_rec["cooldown_until"],
+                                snapshot_cursor=max_step,
                             )
                         continue
                     store.clear_eval_failure("daily", retry_key)
@@ -794,7 +798,7 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
                         ref=item["proposal_id"],
                     )
                     send_personal_card(cfg, card, f"watch-red:{item['proposal_id']}", dry_run=False)
-            all_runs = store.list_runs(exclude_ignored=True, limit=300)
+            all_runs = store.list_runs(exclude_ignored=True, limit=None)
 
         branches = tuple(b.strip() for b in (args.branch or []) if b and b.strip())
         matched = _match_deliverable_runs(all_runs, deliverable_id, req_id=args.req_id, branches=branches)

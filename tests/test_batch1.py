@@ -159,6 +159,14 @@ class TestBatch1Scanner(unittest.TestCase):
             self.assertEqual(after_race["status"], "scanned")
             self.assertEqual(after_race["evaluated_cursor"], 2)
 
+            # Concurrent scan race guard also applies to 'retry' cooldown transitions
+            store.mark_run_status(
+                "agy-ui", "bench-branch", "retry", retry_at="2099-01-01T00:00:00+08:00", snapshot_cursor=2
+            )
+            after_retry_race = store.get_run("agy-ui", "bench-branch")
+            self.assertEqual(after_retry_race["status"], "scanned")
+            self.assertEqual(after_retry_race["retry_at"], "")
+
             # Mixed unindexed + indexed step_index=1 must monotonically advance max_step from 1 to 2
             mixed_dir = fake_brain / "bench-mixed/.system_generated/logs"
             mixed_dir.mkdir(parents=True)

@@ -193,6 +193,9 @@ def main() -> int:
             elif not has_merged_sha and head_full and state_status == "DONE":
                 merged_sha_matches_head = False
                 trust_blockers.append("done_missing_merged_sha")
+            elif not has_merged_sha and head_full and state_status == "CONTINUE" and head_advanced is True:
+                merged_sha_matches_head = False
+                trust_blockers.append("continue_missing_merged_sha_after_head_advance")
 
             if state_status in ("DONE", "CONTINUE") and head_advanced is False:
                 requires_non_code_progress_check = True

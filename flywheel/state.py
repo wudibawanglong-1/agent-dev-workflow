@@ -349,7 +349,16 @@ class StateStore:
         with self._conn() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
-    def mark_run_status(self, source: str, source_id: str, status: str, *, evaluated_cursor: Optional[int] = None, retry_at: str = "") -> None:
+    def mark_run_status(
+        self,
+        source: str,
+        source_id: str,
+        status: str,
+        *,
+        evaluated_cursor: Optional[int] = None,
+        retry_at: str = "",
+        snapshot_cursor: Optional[int] = None,
+    ) -> None:
         ts = now_iso()
         with self._conn() as conn:
             if evaluated_cursor is not None and status in ("evaluated", "failed_exhausted"):
@@ -375,6 +384,31 @@ class StateStore:
                         status,
                         evaluated_cursor,
                         evaluated_cursor,
+                        retry_at,
+                        ts,
+                        source,
+                        source_id,
+                    ),
+                )
+            elif status == "retry" and snapshot_cursor is not None:
+                # Atomic guard: do not apply a stale retry cooldown if a concurrent scan already advanced cursor.max_step.
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = CASE
+                            WHEN COALESCE(CAST(json_extract(cursor_json, '$.max_step') AS INTEGER), 0) > ? THEN 'scanned'
+                            ELSE 'retry'
+                        END,
+                        retry_at = CASE
+                            WHEN COALESCE(CAST(json_extract(cursor_json, '$.max_step') AS INTEGER), 0) > ? THEN ''
+                            ELSE ?
+                        END,
+                        updated_at = ?
+                    WHERE source = ? AND source_id = ?
+                    """,
+                    (
+                        snapshot_cursor,
+                        snapshot_cursor,
                         retry_at,
                         ts,
                         source,

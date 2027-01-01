@@ -312,6 +312,87 @@ def _list_metrics_records(base_token: str, metrics_table_id: str, limit: int = 2
     return [_metrics_row_to_dict(data, i) for i in range(len(rows))]
 
 
+def _aggregate_deliverable_readonly(deliverable_id: str, db_path: Path | None = None) -> dict[str, Any]:
+    """Strictly read-only aggregation of orch-metrics SQLite (no file creation or schema migration)."""
+    empty: dict[str, Any] = {
+        "deliverable_id": deliverable_id,
+        "runs": 0,
+        "sessions": 0,
+        "ok_runs": 0,
+        "failed_runs": 0,
+        "duration_minutes": 0.0,
+        "total_tokens": 0,
+        "agy_tokens": 0,
+        "gpt_tokens": 0,
+        "carbon_tokens": 0,
+    }
+    target = orch_stats.resolve_db_path(db_path)
+    if not target.is_file():
+        return empty
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "deliverable_id" not in cols:
+            return empty
+        run_row = conn.execute(
+            """
+            SELECT COUNT(*),
+                   COALESCE(SUM(CASE WHEN exit_code = 0 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN exit_code != 0 OR exit_code IS NULL THEN 1 ELSE 0 END), 0),
+                   ROUND(COALESCE(SUM(duration_seconds), 0) / 60.0, 1)
+            FROM runs
+            WHERE deliverable_id = ?
+            """,
+            (deliverable_id,),
+        ).fetchone()
+        if not run_row or run_row[0] == 0:
+            return empty
+
+        delta_expr = (
+            "COALESCE(MAX(CASE WHEN COALESCE(tokens_is_delta, 0) = 0 THEN COALESCE(total_tokens, 0) END), 0) "
+            "+ COALESCE(SUM(CASE WHEN tokens_is_delta = 1 THEN COALESCE(total_tokens, 0) ELSE 0 END), 0)"
+            if "tokens_is_delta" in cols
+            else "COALESCE(MAX(COALESCE(total_tokens, 0)), 0)"
+        )
+        sess_rows = conn.execute(
+            f"""
+            SELECT runner,
+                   LOWER(COALESCE(MAX(model), '')) AS model_lc,
+                   CASE WHEN session_id IS NOT NULL AND TRIM(session_id) != '' THEN TRIM(session_id) ELSE '__row_' || id END AS sid_key,
+                   CASE
+                       WHEN runner = 'claude' THEN SUM(COALESCE(total_tokens, 0))
+                       ELSE {delta_expr}
+                   END AS tot_tok
+            FROM runs
+            WHERE deliverable_id = ?
+            GROUP BY runner, sid_key
+            """,
+            (deliverable_id,),
+        ).fetchall()
+        tot_tok = sum(int(r[3] or 0) for r in sess_rows)
+        agy_tok = sum(int(r[3] or 0) for r in sess_rows if r[0] == "agy")
+        gpt_tok = sum(int(r[3] or 0) for r in sess_rows if r[0] == "gpt")
+        carbon_tok = sum(int(r[3] or 0) for r in sess_rows if "carbon" in (r[1] or ""))
+        return {
+            "deliverable_id": deliverable_id,
+            "runs": int(run_row[0]),
+            "sessions": len(sess_rows),
+            "ok_runs": int(run_row[1]),
+            "failed_runs": int(run_row[2]),
+            "duration_minutes": float(run_row[3] or 0.0),
+            "total_tokens": tot_tok,
+            "agy_tokens": agy_tok,
+            "gpt_tokens": gpt_tok,
+            "carbon_tokens": carbon_tok,
+        }
+    except Exception:
+        return empty
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def collect_local_metrics(
     deliverable_id: str,
     *,
@@ -319,13 +400,18 @@ def collect_local_metrics(
     orch_db: Path | None = None,
     flywheel_db: Path | None = None,
     extra_ledgers: list[Path] | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     title = str((ledger_record or {}).get("title") or deliverable_id)
     req_id = str((ledger_record or {}).get("req_id") or "")
     targets = flow_feishu._parse_targets((ledger_record or {}).get("targets"))
     branches = [e["branch"] for e in targets if "repo" in e and e.get("branch")]
 
-    telem = orch_stats.aggregate_deliverable(deliverable_id, db_path=orch_db)
+    telem = (
+        _aggregate_deliverable_readonly(deliverable_id, db_path=orch_db)
+        if read_only
+        else orch_stats.aggregate_deliverable(deliverable_id, db_path=orch_db)
+    )
     fixes, wont_fix = _scan_review_ledgers(deliverable_id, extra_ledgers=extra_ledgers)
     denom = fixes + wont_fix
     fp_rate = round(wont_fix / denom, 4) if denom > 0 else 0.0
@@ -511,7 +597,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     except Exception:
         pass
     ledgers = [Path(p).expanduser() for p in (args.ledger or [])]
-    data = collect_local_metrics(args.deliverable_id, ledger_record=ledger_rec, extra_ledgers=ledgers)
+    data = collect_local_metrics(args.deliverable_id, ledger_record=ledger_rec, extra_ledgers=ledgers, read_only=True)
     print(json.dumps({"ok": True, "metrics": data}, ensure_ascii=False, indent=2))
     return 0
 
@@ -591,7 +677,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
         _, cfg = _load_config_with_path()
         ledger_rec = flow_feishu._get_record(cfg, args.deliverable_id)
         ledgers = [Path(p).expanduser() for p in (args.ledger or [])]
-        collected = collect_local_metrics(args.deliverable_id, ledger_record=ledger_rec, extra_ledgers=ledgers)
+        collected = collect_local_metrics(
+            args.deliverable_id,
+            ledger_record=ledger_rec,
+            extra_ledgers=ledgers,
+            read_only=bool(args.dry_run),
+        )
 
         if args.dry_run:
             # Strict read-only dry-run: discover existing table if present, never create table or persist config.
