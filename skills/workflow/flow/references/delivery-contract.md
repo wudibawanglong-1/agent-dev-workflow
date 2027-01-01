@@ -64,7 +64,8 @@ Base/Wiki 常规读写统一走 `~/.agents/skills/flow/scripts/flow_feishu.py`�
 FLOW_FEISHU=~/.agents/skills/flow/scripts/flow_feishu.py
 python3 "$FLOW_FEISHU" status [--check-rev] [--json]
 python3 "$FLOW_FEISHU" get <deliverable_id>
-python3 "$FLOW_FEISHU" init <deliverable_id> --req-id <req_id> --title "<title>"
+python3 "$FLOW_FEISHU" init <deliverable_id> --req-id <req_id> --title "<title>" [--prd-url "<PRD_URL>"] [--meeting-url "<URL>"] [--source-text "<要点>"]
+python3 "$FLOW_FEISHU" sync-decisions <deliverable_id> --doc "<PRD_URL>" --file <decisions.md> [--fallback-doc "<workspace_url>"]
 python3 "$FLOW_FEISHU" patch <deliverable_id> --status DELIVERING --repo <repo> --branch <branch> --feature-sha <sha> --verified-sha "" --deploy-sha "" --clear-exec-blocker
 python3 "$FLOW_FEISHU" patch <deliverable_id> --repo <repo> --verified-sha <sha>
 python3 "$FLOW_FEISHU" patch <deliverable_id> --repo <repo> --deploy-sha <sha>

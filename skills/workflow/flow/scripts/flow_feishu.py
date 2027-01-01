@@ -47,9 +47,9 @@ def _load_config() -> dict[str, Any]:
     raise RuntimeError(f"Flow config not found in: {[str(p) for p in candidates]}")
 
 
-def _run_lark(args: list[str], retry_1254291: bool = True) -> dict[str, Any]:
+def _run_lark(args: list[str], retry_1254291: bool = True, input_text: str | None = None) -> dict[str, Any]:
     cmd = ["lark-cli", *args, "--as", "user"]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, input=input_text, capture_output=True, text=True)
     raw = proc.stdout.strip()
     if not raw:
         raise RuntimeError(f"lark-cli failed (rc={proc.returncode}): {proc.stderr.strip()[:400]}")
@@ -61,7 +61,7 @@ def _run_lark(args: list[str], retry_1254291: bool = True) -> dict[str, Any]:
         err_blob = json.dumps(data, ensure_ascii=False)
         if retry_1254291 and "1254291" in err_blob:
             time.sleep(0.8)
-            return _run_lark(args, retry_1254291=False)
+            return _run_lark(args, retry_1254291=False, input_text=input_text)
         raise RuntimeError(f"lark-cli error: {err_blob[:400]}")
     return data
 
@@ -336,11 +336,132 @@ def cmd_get(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fetch_doc_markdown(doc_url_or_token: str) -> str:
+    res = _run_lark(["docs", "+fetch", "--doc", doc_url_or_token, "--doc-format", "markdown", "--format", "json"])
+    doc = (res.get("data") or {}).get("document") or {}
+    return str(doc.get("content") or "")
+
+
+def _write_workspace_source_index(
+    workspace_url: str,
+    deliverable_id: str,
+    req_id: str,
+    prd_url: str | None = None,
+    meeting_url: str | None = None,
+    source_text: str | None = None,
+) -> dict[str, Any]:
+    clean_prd = _strip_md_link(prd_url) if prd_url else None
+    clean_meeting = _strip_md_link(meeting_url) if meeting_url else None
+    clean_text = source_text.strip() if source_text else None
+    if not (clean_prd or clean_meeting or clean_text):
+        return {"written": False, "reason": "no_source_provided"}
+
+    existing = _fetch_doc_markdown(workspace_url)
+    if "## 需求来源" in existing or (clean_prd and clean_prd in existing):
+        return {"written": False, "reason": "already_present"}
+
+    lines = [
+        "## 需求来源",
+        "",
+        f"- **交付单元**：`{deliverable_id}`（需求编号：`{req_id}`）",
+    ]
+    if clean_prd:
+        lines.append(f"- **原 PRD**：{clean_prd}")
+    if clean_meeting:
+        lines.append(f"- **会议纪要 / 逐字稿**：{clean_meeting}")
+    if clean_text:
+        lines.extend(["", clean_text])
+    md_body = "\n".join(lines) + "\n"
+    _run_lark(
+        ["docs", "+update", "--doc", workspace_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
+        input_text=md_body,
+    )
+    return {"written": True, "target": workspace_url}
+
+
+def _find_heading_and_is_last(doc_url: str, heading_text: str) -> tuple[str | None, bool]:
+    res = _run_lark([
+        "docs", "+fetch", "--doc", doc_url,
+        "--scope", "outline", "--max-depth", "2",
+        "--doc-format", "xml", "--detail", "with-ids", "--format", "json",
+    ])
+    xml_out = str(((res.get("data") or {}).get("document") or {}).get("content") or "")
+    matches = list(re.finditer(r'<(h[12])\s+id="([^"]+)"[^>]*>(.*?)</\1>', xml_out, re.S))
+    for idx, m in enumerate(matches):
+        plain = re.sub(r"<[^>]+>", "", m.group(3)).strip()
+        if plain == heading_text:
+            return m.group(2), (idx == len(matches) - 1)
+    return None, True
+
+
+def _section_top_block_range(doc_url: str, start_id: str) -> tuple[str, str] | None:
+    import xml.etree.ElementTree as ET
+
+    res = _run_lark([
+        "docs", "+fetch", "--doc", doc_url,
+        "--scope", "section", "--start-block-id", start_id,
+        "--doc-format", "xml", "--detail", "with-ids", "--format", "json",
+    ])
+    frag = str(((res.get("data") or {}).get("document") or {}).get("content") or "").strip()
+    if not frag:
+        return None
+    try:
+        root = ET.fromstring(frag)
+    except ET.ParseError:
+        return (start_id, start_id)
+    ids = [child.attrib["id"] for child in root if child.attrib.get("id")]
+    if not ids:
+        return (start_id, start_id)
+    return (ids[0], ids[-1])
+
+
+def _upsert_alignment_section(doc_url: str, heading_text: str, body_md: str) -> dict[str, Any]:
+    clean_body = re.sub(r"^#{1,3}\s+.*\n+", "", body_md.strip(), count=1) if body_md.strip().startswith(f"## {heading_text}") else body_md.strip()
+    md_payload = f"## {heading_text}\n\n{clean_body}\n"
+
+    h_id, is_last = _find_heading_and_is_last(doc_url, heading_text)
+    if h_id is None:
+        _run_lark(
+            ["docs", "+update", "--doc", doc_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
+            input_text=md_payload,
+        )
+        return {"action": "appended", "target": doc_url, "heading": heading_text}
+
+    if not is_last:
+        raise RuntimeError(f"Alignment heading {heading_text!r} exists but is not the last chapter; refusing to overwrite neighboring chapters")
+
+    rng = _section_top_block_range(doc_url, h_id)
+    if rng is not None:
+        first_id, last_id = rng
+        if first_id == last_id:
+            _run_lark(["docs", "+update", "--doc", doc_url, "--command", "block_delete", "--block-id", first_id, "--format", "json"])
+        else:
+            _run_lark(["docs", "+update", "--doc", doc_url, "--command", "block_delete", "--start-block-id", first_id, "--end-block-id", last_id, "--format", "json"])
+    _run_lark(
+        ["docs", "+update", "--doc", doc_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
+        input_text=md_payload,
+    )
+    return {"action": "replaced", "target": doc_url, "heading": heading_text}
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     cfg = _load_config()
     rec = _get_record(cfg, args.deliverable_id)
     if rec is not None:
-        print(json.dumps({"ok": True, "created": False, "record": rec}, ensure_ascii=False))
+        src_info = None
+        if rec.get("workspace_url") and (args.prd_url or args.meeting_url or args.source_text):
+            src_info = _write_workspace_source_index(
+                rec["workspace_url"],
+                args.deliverable_id,
+                rec.get("req_id") or args.req_id,
+                prd_url=args.prd_url,
+                meeting_url=args.meeting_url,
+                source_text=args.source_text,
+            )
+        out: dict[str, Any] = {"ok": True, "created": False, "record": rec}
+        if src_info is not None:
+            out["source_index"] = src_info
+        print(json.dumps(out, ensure_ascii=False))
         return 0
 
     node_title = f"{args.deliverable_id} {args.title}".strip()
@@ -370,9 +491,48 @@ def cmd_init(args: argparse.Namespace) -> int:
         "--table-id", cfg["table_id"],
         "--json", payload,
     ])
+    src_info = None
+    if args.prd_url or args.meeting_url or args.source_text:
+        src_info = _write_workspace_source_index(
+            raw_url,
+            args.deliverable_id,
+            args.req_id,
+            prd_url=args.prd_url,
+            meeting_url=args.meeting_url,
+            source_text=args.source_text,
+        )
     created = _get_record(cfg, args.deliverable_id)
-    print(json.dumps({"ok": True, "created": True, "record": created}, ensure_ascii=False))
+    out = {"ok": True, "created": True, "record": created}
+    if src_info is not None:
+        out["source_index"] = src_info
+    print(json.dumps(out, ensure_ascii=False))
     return 0
+
+
+def cmd_sync_decisions(args: argparse.Namespace) -> int:
+    body_md = Path(args.file).expanduser().read_text(encoding="utf-8").strip()
+    if not body_md:
+        raise ValueError(f"Decisions file is empty: {args.file}")
+    heading = (args.heading or f"需求澄清与对齐记录（{args.deliverable_id}）").strip()
+    target_doc = _strip_md_link(args.doc) or ""
+    if not target_doc:
+        raise ValueError("Missing target PRD --doc URL or token")
+    try:
+        res = _upsert_alignment_section(target_doc, heading, body_md)
+        print(json.dumps({"ok": True, "written_to": "prd", **res}, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        fb = _strip_md_link(args.fallback_doc) if args.fallback_doc else None
+        if not fb:
+            raise
+        res = _upsert_alignment_section(fb, heading, body_md)
+        print(json.dumps({
+            "ok": True,
+            "written_to": "fallback",
+            "prd_warning": str(exc)[:300],
+            **res,
+        }, ensure_ascii=False))
+        return 0
 
 
 def cmd_patch(args: argparse.Namespace) -> int:
@@ -705,7 +865,18 @@ def main() -> int:
     p_init.add_argument("deliverable_id")
     p_init.add_argument("--req-id", required=True)
     p_init.add_argument("--title", required=True)
+    p_init.add_argument("--prd-url", default=None, help="Original PRD URL saved as live link on workspace root doc")
+    p_init.add_argument("--meeting-url", default=None, help="Optional meeting notes URL saved alongside PRD link")
+    p_init.add_argument("--source-text", default=None, help="Optional brief requirement text when no PRD URL exists")
     p_init.set_defaults(func=cmd_init)
+
+    p_sd = sub.add_parser("sync-decisions", help="Idempotently write/update alignment record as last chapter of PRD")
+    p_sd.add_argument("deliverable_id")
+    p_sd.add_argument("--doc", required=True, help="Original PRD URL or token")
+    p_sd.add_argument("--file", required=True, help="Markdown file containing confirmed alignment summary")
+    p_sd.add_argument("--heading", default=None, help="Override section heading (default: 需求澄清与对齐记录（<deliverable_id>）)")
+    p_sd.add_argument("--fallback-doc", default=None, help="Workspace doc URL used if original PRD is read-only")
+    p_sd.set_defaults(func=cmd_sync_decisions)
 
     p_patch = sub.add_parser("patch", help="Safely patch specified Base row fields")
     p_patch.add_argument("deliverable_id")

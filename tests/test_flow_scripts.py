@@ -447,5 +447,94 @@ class TestPostFlowGatedEvaluation(unittest.TestCase):
                 self.assertIn("demand:900001", captured_dossiers[0])
 
 
+class TestFlowFeishuPrdAndDecisions(unittest.TestCase):
+    def test_workspace_source_index_is_idempotent(self) -> None:
+        doc_state = {"content": ""}
+
+        def fake_lark(args: list[str], retry_1254291: bool = True, input_text: str | None = None) -> dict:
+            if "+fetch" in args:
+                return {"ok": True, "data": {"document": {"content": doc_state["content"]}}}
+            if "+update" in args and "append" in args:
+                doc_state["content"] += input_text or ""
+                return {"ok": True, "data": {"result": "success"}}
+            raise AssertionError(f"Unexpected lark args: {args}")
+
+        with mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_lark):
+            r1 = flow_feishu._write_workspace_source_index(
+                "https://wiki.example.test/wiki/ws1", "d-1", "1001",
+                prd_url="https://wiki.example.test/wiki/prd1",
+                meeting_url="https://wiki.example.test/wiki/mtg1",
+            )
+            r2 = flow_feishu._write_workspace_source_index(
+                "https://wiki.example.test/wiki/ws1", "d-1", "1001",
+                prd_url="https://wiki.example.test/wiki/prd1",
+            )
+        self.assertTrue(r1["written"])
+        self.assertFalse(r2["written"])
+        self.assertEqual(doc_state["content"].count("## 需求来源"), 1)
+        self.assertIn("https://wiki.example.test/wiki/prd1", doc_state["content"])
+        self.assertIn("https://wiki.example.test/wiki/mtg1", doc_state["content"])
+
+    def test_sync_decisions_append_replace_and_readonly_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dec_file = Path(tmp) / "decisions.md"
+            dec_file.write_text("- Q1: keep simple\n- Q2: zero legacy compat\n", encoding="utf-8")
+
+            calls: list[tuple[list[str], str | None]] = []
+            mode = {"has_heading": False, "is_last": True, "prd_readonly": False}
+
+            def fake_lark(args: list[str], retry_1254291: bool = True, input_text: str | None = None) -> dict:
+                calls.append((args, input_text))
+                target = args[args.index("--doc") + 1] if "--doc" in args else ""
+                if "+fetch" in args and "outline" in args:
+                    if mode["has_heading"] and target.endswith("prd1"):
+                        extra = '<h2 id="h_after">附录</h2>' if not mode["is_last"] else ""
+                        xml = f'<fragment mode="outline"><outline><h2 id="h_align">需求澄清与对齐记录（d-1）</h2>{extra}</outline></fragment>'
+                    else:
+                        xml = '<fragment mode="outline"><outline><h2 id="h_bg">背景</h2></outline></fragment>'
+                    return {"ok": True, "data": {"document": {"content": xml}}}
+                if "+fetch" in args and "section" in args:
+                    xml = '<fragment mode="section"><h2 id="h_align">需求澄清与对齐记录（d-1）</h2><p id="p_old">old</p></fragment>'
+                    return {"ok": True, "data": {"document": {"content": xml}}}
+                if "+update" in args and mode["prd_readonly"] and target.endswith("prd1"):
+                    raise RuntimeError("permission denied")
+                return {"ok": True, "data": {"result": "success"}}
+
+            ns = argparse.Namespace(
+                deliverable_id="d-1",
+                doc="https://wiki.example.test/wiki/prd1",
+                file=str(dec_file),
+                heading=None,
+                fallback_doc="https://wiki.example.test/wiki/ws1",
+            )
+            with mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_lark), mock.patch("sys.stdout") as out:
+                # 1) First write appends cleanly to PRD
+                flow_feishu.cmd_sync_decisions(ns)
+                self.assertTrue(any("append" in c[0] and c[0][c[0].index("--doc") + 1].endswith("prd1") for c in calls))
+
+                # 2) Re-run deletes existing last section and re-appends (replace)
+                calls.clear()
+                mode["has_heading"] = True
+                flow_feishu.cmd_sync_decisions(ns)
+                self.assertTrue(any("block_delete" in c[0] and "h_align" in c[0] and "p_old" in c[0] for c in calls))
+                self.assertTrue(any("append" in c[0] for c in calls))
+
+                # 3) Read-only PRD falls back to workspace doc
+                calls.clear()
+                mode["has_heading"] = False
+                mode["prd_readonly"] = True
+                flow_feishu.cmd_sync_decisions(ns)
+                self.assertTrue(any("append" in c[0] and c[0][c[0].index("--doc") + 1].endswith("ws1") for c in calls))
+
+                # 4) Middle heading (not last chapter) refuses to clobber PRD and falls back
+                calls.clear()
+                mode["has_heading"] = True
+                mode["is_last"] = False
+                mode["prd_readonly"] = False
+                flow_feishu.cmd_sync_decisions(ns)
+                self.assertFalse(any("block_delete" in c[0] for c in calls))
+                self.assertTrue(any("append" in c[0] and c[0][c[0].index("--doc") + 1].endswith("ws1") for c in calls))
+
+
 if __name__ == "__main__":
     unittest.main()
