@@ -4,15 +4,15 @@ description: 用户要求调用 Codex CLI（codex）、GPT 或 OpenAI 模型，�
 argument-hint: "[--model <模型ID>] [--effort <推理深度>] [--resume <会话ID>] [交给目标模型的任务]"
 ---
 
-读取用户本轮请求与当前会话讨论，整理交接指令后调用 `~/.agents/skills/gpt/scripts/run_gpt.sh` 执行委派。交接应包含目标、背景、已确认决策、待确认项、工作目录、操作范围与交付要求；保留关键路径与细节，省略无关聊天与凭据。
+读取用户本轮请求与当前会话讨论，整理交接指令后调用 `~/.agents/skills/gpt/scripts/run_gpt.sh` 执行委派。交接应包含目标、背景、已确认决策、待确认项、工作目录、操作范围与交付要求；**直接传递一手源文档/基线/排雷路径供按需直读（不做有损二手转述）**，省略无关聊天与凭据。
 
 Codex 会自动加载 `~/.codex/AGENTS.md` 与项目 `AGENTS.md`，交接指令不要复制通用规则原文，只写本次任务特有约束与新确认决策。
 
 ## 模型选择
 
-- 默认模型：`gpt-6.3-astra`，默认推理深度：`medium`（`low` / `medium` / `high` / `xhigh`）。
+- 默认模型：`gpt-6.3-astra`，常规任务默认 `medium`（`low` / `medium` / `high` / `xhigh`）；**架构设计、复杂方案评审、核心/终审 Code Review 默认 `--effort high`**，已知脚本、冒烟、简单追问或极窄增量复核用 `low` / `medium`（高风险并发/资金问题复审不因 R2+ 降档）。
 - 显式指定模型或推理深度时按原值透传，不确定可用时绝不猜测改写，报错如实反馈，不静默回退默认模型。
-- 简称映射：“gpt 6.3”/“6.3” → `gpt-6.3-astra`；`mid` → `medium`；已知脚本、冒烟或简单追问默认 `--effort low`（高风险并发/资金问题复审不因 R2+ 降档）。
+- 简称映射：“gpt 6.3”/“6.3” → `gpt-6.3-astra`；`mid` → `medium`。
 - 返回结果时注明实际模型 ID、推理深度与 `session_id`。
 
 ## 调用（统一走 `run_gpt.sh`）

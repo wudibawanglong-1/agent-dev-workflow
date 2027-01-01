@@ -1,10 +1,11 @@
 # 编码任务卡：<batch>（<deliverable_id>）
 
-> **精简硬规**：严禁把 `impl.md` 正文段落抄进本卡；本卡只保留目标、章节引用、范围边界与 3~5 条必验不变量。`<orch_dir>` 由主控按 `(deliverable_id, repo)` 显式传入（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`），禁从需求编号自行推导。
+> **精简硬规**：严禁把 `impl.md` 正文段落抄进本卡；本卡只保留目标、章节引用、一手源路径、范围边界与 3~5 条必验不变量。`<orch_dir>` 由主控按 `(deliverable_id, repo)` 显式传入（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`），禁从需求编号自行推导。
 
 ## 本批目标与范围
 - 目标：`<一句话功能交付目标>`
 - 契约引用：`<orch_dir>/impl.md`（仅聚焦 `<章节编号>`）与 `<orch_dir>/common.md`
+- 一手源路径（按需直读原文，禁靠有损二手转述）：`<orch_dir>/req.md`、同 SHA `baseline.md` / `pre-impl-hazards.md`（如有）
 - 修改范围：`允许改动的模块/目录`；禁止越界：`<本批不碰的模块/共享热点文件>`
 
 ## 必验不变量与反例（3~5 条）

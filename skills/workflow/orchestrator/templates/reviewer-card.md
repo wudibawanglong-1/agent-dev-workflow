@@ -2,6 +2,7 @@
 
 ## 客观输入（无菌室独立审查）
 - 实施方案：`<orch_dir>/impl.md`（本批聚焦：`<章节编号>`；`<orch_dir>` 由主控按 `(deliverable_id, repo)` 显式传入）与 `<orch_dir>/common.md`
+- 一手源路径（按需直读核验，不依赖二手转述）：`<orch_dir>/req.md`、同 SHA `baseline.md` / `pre-impl-hazards.md`（如有）
 - 本批目标：`<一句话功能交付目标>`
 - 待审改动：在当前 worktree 内自行执行 `git diff <base_sha>` 与 `git status --untracked-files=all`
 - 触及外部契约的主动偏离（≤3 行）：`<无 / 逐条列>`
@@ -15,8 +16,8 @@
 3. **对抗性用例**：缺失关键边界/并发/异常或真实容器集成用例时，按编号写入报告清单交主控分诊后由 `fixer` 补写。
 
 ## 双输出与 Verdict 语义
-- 完整报告写盘 `<orch_dir>/reports/<batch>-verify.md`（只读沙箱无法写盘时直接按同格式输出供主控转存）：**P0/P1 置顶**，每条带固定编号（`[P0-1]`、`[P1-1]`、`[P2-1]`）、`文件:行号`、触发路径与具体影响；通过项放后半段。
-- 终端首行输出 `VERDICT: PASS | NEEDS_FIX | BLOCKED | P0=<n> P1=<n> P2=<n>`，全文 **≤15 行**：
+- 完整报告写盘 `<orch_dir>/reports/<batch>-verify.md`（只读沙箱无法写盘时直接按同格式输出供主控转存）：**首行输出 `VERDICT`**，正文轻量化自由展开实证发现（P0/P1 置顶，每条用 `[P0|P1] file:line — 标题` 写清触发链路、影响与最小修法，P2 无高价值直接省略）；无阻塞项时附已核验的关键不变量与源码锚点。
+- 向上给主控的终端摘要首行输出 `VERDICT: PASS | NEEDS_FIX | BLOCKED | P0=<n> P1=<n> P2=<n>`，全文 **≤15 行**：
   - **`PASS`**：`P0=0` 且无须修复的高 ROI P1（仅有 P2/风格建议必须输出 `PASS`）。
   - **`NEEDS_FIX`**：存在真 P0（契约/不变量违背或真实缺陷）或高 ROI P1。
   - **`BLOCKED`**：编译/测试/环境受阻导致无法完成验收（不消耗修复预算）。
