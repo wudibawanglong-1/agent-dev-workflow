@@ -16,7 +16,7 @@ metadata:
 | 角色 | 默认执行器 | 核心职责与生命周期 |
 |---|---|---|
 | **主控** | 当前会话 | 串联阶段、澄清拍板、ROI/熔断裁决、维护 `/tmp/p2d-<id>/STATE.md` 与 `@worker` 路由（不亲读大段原文/PNG） |
-| **`intake`（按需）** | Swarm 干净 worker（`gemini-4-neon-high`）/ 子 Agent | 长 PRD/多文档摸底落 `prd-digest.md`（保留删除线与变更口径），回 ≤15 行速览，**用完即 `kill`** |
+| **`intake`（按需）** | Swarm 干净 worker（`gemini-4-neon-high`）/ 子 Agent | 长 PRD/多文档摸底落 `prd-digest.md`（保留删除线与变更口径），回精炼摘要与产物路径，**用完即 `kill`** |
 | **`researcher`** | `/gpt`（直调 `run_gpt.sh`） | Phase 0 现状/量级摸底 + Phase 2→3 定向排雷 + 随叫随派；`--save-result` 直落 `baseline.md` / `pre-impl-hazards.md` |
 | **`griller-gpt`** | `/gpt`（独立只读） | Phase 1 触发 `grilling` 后并行建设计树挖资金/状态/并发/存量盲区（`--save-result` 落 `grill-gpt.md`），随拍板 `--resume` |
 | **`designer-neon` / `designer-carbon` / `designer-gpt`** | 3 路异构并行：`gemini-4-neon-high`（无 Swarm 走 `/agy --mode plan`）∥ `gemini-4-carbon-high`（无 Swarm 走 `/agy --model gemini-4-carbon-high --mode plan`）∥ `/gpt`（`run_gpt.sh --sandbox read-only --effort high`） | Phase 2 **同目标异构方案切磋**：共享同一第一性原理目标（不绑僵化人设），R1 独立盲出 + R2 挑战致命假设与否决过度设计（`/gpt` 用 `--save-result` 落盘）；**锁定即 `kill`，禁复用进 Phase 3/4** |
@@ -25,7 +25,7 @@ metadata:
 | **`spec-writer`** | Swarm 干净新开（`gemini-4-neon-high`，**禁 `fork`**）/ 子 Agent | Phase 5 按封板 SSOT（记 `revision_id`）生成评审稿，交付后 `waiting` 供重渲，结项 `kill` |
 
 > **四条硬红线**：
-> 1. **冻结文件总线与一手源开放**：标准/重型支持 `swarm` 时，Phase 0 首步 `swarm(action="title")`（worker 一律 `workspace: "inherit"` 只读）。固定在 `/tmp/p2d-<id>/` 维护：`STATE.md`（≤25 行、锁 `<target-ref>@<commit>` 与飞书版本）、`prd-digest.md`、`baseline.md`、`decisions.md`、`architecture.md`、`pre-impl-hazards.md`（按需）；拍板或硬契约变更先刷新对应文件再派下游。**向上向主控汇报保持 ≤15 行摘要**以保护主控上下文；**向下游一律直传冻结总线与一手源路径**（原 PRD/纪要、`baseline.md`、`pre-impl-hazards.md` 等），让强模型按需直读原文而非依赖有损二次转述。
+> 1. **冻结文件总线与一手源开放**：标准/重型支持 `swarm` 时，Phase 0 首步 `swarm(action="title")`（worker 一律 `workspace: "inherit"` 只读）。固定在 `/tmp/p2d-<id>/` 维护：`STATE.md`（精炼索引，锁 `<target-ref>@<commit>` 与飞书版本）、`prd-digest.md`、`baseline.md`、`decisions.md`、`architecture.md`、`pre-impl-hazards.md`（按需）；拍板或硬契约变更先刷新对应文件再派下游。**向上向主控仅回精炼执行摘要**（结论、关键风险/阻塞项与产物路径，详报/日志写盘不刷屏）；**向下游一律直传冻结总线与一手源路径**（原 PRD/纪要、`baseline.md`、`pre-impl-hazards.md` 等），让强模型按需直读原文而非依赖有损二次转述。
 > 2. **异构直调与只读禁写盘**：`/gpt` 角色直走 `run_gpt.sh`；Phase 2 三方盲出交卷前**绝不贴留言板防锚定泄题**。所有 `--sandbox read-only` worker **严禁自行写盘**，统一通过 `run_gpt.sh --save-result <冻结文件路径>` 由外层脚本在成功非空时原子落盘。
 > 3. **全下游隔离**：`designer-neon` 与 `designer-carbon` 锁定即 `kill`；Phase 3 `impl-writer`、Phase 4 双审与 Phase 5 `spec-writer` 一律**干净新开（禁 `fork` 脏历史）**，基于冻结总线与一手源路径独立作业。
 > 4. **人工闸门与主权**：独立单跑时 Phase 1（`grilling`）、Phase 3（`design-doc-impl`）、Phase 5（`design-doc-spec`）须人工触发；**外层显式开启「自动串联」时（如 `/flow new`），前置条件达成即自动进入这 3 步（免手敲命令），但业务澄清回答、Phase 2 架构拍板与最终封板确认始终归用户**。Phase 4 落盘后一律自动触发；**改业务范围、资金底线、人工责任或架构选型的简化必交用户拍板**；短命 worker 用完即 `kill`，常驻阶段间 `waiting`，结项统一 `kill`。
@@ -66,7 +66,7 @@ metadata:
 4. **冻结 `architecture.md` + 定向排雷**：拍板后落盘 `architecture.md`（同步刷新 `decisions.md` / `STATE.md`）。凡动老表/老索引、新建 App/共享依赖或关键中间件保障，进 Phase 3 前必派 `researcher`（`--save-result /tmp/p2d-<id>/pre-impl-hazards.md`）对照 `design-doc-impl/references/high-risk-checks.md` 排雷（推翻选型先回用户微调）。
 
 ### Phase 3｜SSOT 纯契约实施方案（`design-doc-impl`）
-独立单跑等用户触发 `/design-doc-impl <目标文档链接>`（重型逐卷触发；自动串联在拍板与排雷后直接进入）。Swarm **干净新开 `impl-writer`（禁 `fork`）**，传冻结总线与一手源路径（原 PRD/`prd-digest.md` + `baseline.md` + `pre-impl-hazards.md` + `decisions.md` + `architecture.md`，按需直读原文），按 5 块纯契约框架落 `impl.md`（消解 `pre-impl-hazards.md`、≤25–35 KB、跳过内置复核），写飞书回读，回 ≤15 行摘要并 `waiting`（阻塞编码未核实项标 `待拍板`）。
+独立单跑等用户触发 `/design-doc-impl <目标文档链接>`（重型逐卷触发；自动串联在拍板与排雷后直接进入）。Swarm **干净新开 `impl-writer`（禁 `fork`）**，传冻结总线与一手源路径（原 PRD/`prd-digest.md` + `baseline.md` + `pre-impl-hazards.md` + `decisions.md` + `architecture.md`，按需直读原文），按 5 块纯契约框架落 `impl.md`（消解 `pre-impl-hazards.md`、≤25–35 KB、跳过内置复核），写飞书回读，回精炼摘要（结论、产物路径与阻塞项）并 `waiting`（阻塞编码未核实项标 `待拍板`）。
 
 ### Phase 4｜异构双审、分类路由、复杂度熔断与封板（**实施稿落盘后自动触发**）
 1. **R1 异构双审（聚焦硬契约、DB 与并发不变量）**：并行派发全新 `/gpt`（`reviewer-gpt`，标准/重型默认 `--effort high`）与干净新开 `reviewer-agy`（`gemini-4-carbon-high`，禁 `fork`），均直传冻结总线与一手源路径（原 PRD/`prd-digest.md` + `baseline.md` + `pre-impl-hazards.md` + `decisions.md` + `architecture.md` + `impl.md`；分卷 B 另传 `part-a/impl.md`），首行输出 `VERDICT: PASS | NEEDS_FIX` 后自由展开实证发现（`[P0|P1] 章节/锚点 — 标题`、触发链路与最小修法，禁繁琐多括号填表）：

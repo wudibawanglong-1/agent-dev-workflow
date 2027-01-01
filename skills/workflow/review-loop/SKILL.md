@@ -39,7 +39,7 @@ argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>
 1. 运行 `python3 "$HELPER" init`（透传 `--base` / `--committed-only` / `--include-tests` / `--blast-radius` / `--no-blast-radius` / `--out-dir`），获取 `out_dir`、`initial_tree`、分层分片（`tier1_chunks`、`tier2_chunks`、`is_large_diff`、`file_map_file`）及 0-Token 高危信号（`needs_blast_radius`、`blast_radius_triggers`）。
 2. **洁净闸门**：`--committed-only` 且 `dirty_overlap_files` 非空 → 暂停提示 `git stash` 或提交（无头返 `BLOCKED`）；`chunks` 为空须核清是无生产增量还是基准选错，后者返 `BLOCKED` 而非假 `PASS`。初始化 `<out_dir>/ledger.md`。
 3. **高危变更 Diff 外影响面核查（Blast-Radius，仅 `needs_blast_radius == true` 时触发）**：
-   - 针对 `blast_radius_triggers` 命中的公共库/依赖/契约/基础设施或跨模块核心文件，由主控只读检索 **Diff 外一至两跳调用方、MQ/RPC 消费方、序列化/配置依赖**，沉淀 `<out_dir>/blast-radius.md`（**≤ 40 行**），仅列：① Diff 外依赖点（`文件:行号`）；② 须守住的跨边界安全假设（序列化/旧数据/锁/资源隔离）；③ 可实证验证命令或单测点（不靠口头宣称“兼容”）。普通单模块改动不触发（0 开销）。
+   - 针对 `blast_radius_triggers` 命中的公共库/依赖/契约/基础设施或跨模块核心文件，由主控只读检索 **Diff 外一至两跳调用方、MQ/RPC 消费方、序列化/配置依赖**，沉淀精炼 `<out_dir>/blast-radius.md`（紧扣高危影响面，禁贴大段源码），仅列：① Diff 外依赖点（`文件:行号`）；② 须守住的跨边界安全假设（序列化/旧数据/锁/资源隔离）；③ 可实证验证命令或单测点（不靠口头宣称“兼容”）。普通单模块改动不触发（0 开销）。
 
 ### R1 大 Diff 分层漏斗（`is_large_diff == true`）
 
