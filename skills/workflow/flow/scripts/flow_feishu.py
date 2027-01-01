@@ -15,7 +15,10 @@ Encapsulates protocol pitfalls ONLY — contains zero workflow routing logic:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -23,7 +26,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\((https?://[^)]+)\)")
 WIKI_TOKEN_RE = re.compile(r"/wiki/([A-Za-z0-9_-]+)")
@@ -33,6 +36,138 @@ IMPL_REV_RE = re.compile(r"(https?://[^\s,;]+)\s*@rev:([A-Za-z0-9_-]+)")
 RELEASE_TAG = "[上线阻塞]"
 EXEC_TYPE_PREFIXES = ("[BLOCKED]", "[FUSE]", "[决策熔断", "[执行阻塞")
 TERMINAL_STATUSES = frozenset({"CLOSED", "CANCELLED", "RELEASED"})
+DEFAULT_LARK_TIMEOUT_SEC = float(os.environ.get("FLOW_LARK_TIMEOUT_SEC", "25"))
+DEFAULT_LOCK_TIMEOUT_SEC = float(os.environ.get("FLOW_LOCK_TIMEOUT_SEC", "30"))
+PATCH_MAX_ATTEMPTS = 3
+
+_ACTIVE_LARK_TIMEOUT: float | None = None
+_ACTIVE_LARK_DEADLINE: float | None = None
+
+
+class LarkTimeoutError(TimeoutError):
+    """Raised when a lark-cli invocation or overall operation budget times out."""
+
+
+class PartialWriteError(RuntimeError):
+    """Raised when a multi-step document mutation leaves partial state; must not fall back silently."""
+
+
+class PrdFallbackAllowedError(RuntimeError):
+    """Raised strictly for pre-mutation read-only/permission/layout refusals safe to route to fallback_doc."""
+
+
+READONLY_PERMISSION_MARKERS = (
+    "permission",
+    "forbidden",
+    "no permission",
+    "readonly",
+    "read-only",
+    "access denied",
+    "unauthorized",
+    "99991672",
+    "1770032",
+    "1770003",
+)
+HTTP_403_RE = re.compile(r"\b(?:http\s*403|status(?:\s*code)?\s*[:=]?\s*403|code\s*[:=]?\s*403)\b", re.I)
+
+
+def _is_readonly_permission_error(exc: Exception) -> bool:
+    msg = str(exc)
+    msg_l = msg.lower()
+    return any(marker in msg_l for marker in READONLY_PERMISSION_MARKERS) or bool(HTTP_403_RE.search(msg))
+
+
+def _sleep_bounded(seconds: float) -> None:
+    """Sleep up to `seconds`, honoring any active overall operation deadline."""
+    if seconds <= 0:
+        return
+    if _ACTIVE_LARK_DEADLINE is not None:
+        remaining = _ACTIVE_LARK_DEADLINE - time.monotonic()
+        if remaining <= 0:
+            raise LarkTimeoutError("lark-cli operation deadline exceeded")
+        if remaining <= seconds:
+            time.sleep(remaining)
+            raise LarkTimeoutError("lark-cli operation deadline exceeded")
+    time.sleep(seconds)
+
+
+@contextlib.contextmanager
+def lark_timeout_budget(
+    call_timeout: float | None = None,
+    total_deadline_sec: float | None = None,
+) -> Iterator[None]:
+    """Scope per-call timeout and total wall-clock deadline for nested _run_lark calls."""
+    global _ACTIVE_LARK_TIMEOUT, _ACTIVE_LARK_DEADLINE
+    prev_timeout = _ACTIVE_LARK_TIMEOUT
+    prev_deadline = _ACTIVE_LARK_DEADLINE
+    if call_timeout is not None:
+        _ACTIVE_LARK_TIMEOUT = float(call_timeout)
+    if total_deadline_sec is not None:
+        new_deadline = time.monotonic() + float(total_deadline_sec)
+        _ACTIVE_LARK_DEADLINE = (
+            min(prev_deadline, new_deadline) if prev_deadline is not None else new_deadline
+        )
+    try:
+        yield
+    finally:
+        _ACTIVE_LARK_TIMEOUT = prev_timeout
+        _ACTIVE_LARK_DEADLINE = prev_deadline
+
+
+def _effective_lark_timeout(explicit_timeout: float | None = None) -> float:
+    base = (
+        float(explicit_timeout)
+        if explicit_timeout is not None
+        else (_ACTIVE_LARK_TIMEOUT if _ACTIVE_LARK_TIMEOUT is not None else DEFAULT_LARK_TIMEOUT_SEC)
+    )
+    if _ACTIVE_LARK_DEADLINE is not None:
+        remaining = _ACTIVE_LARK_DEADLINE - time.monotonic()
+        if remaining <= 0:
+            raise LarkTimeoutError("lark-cli operation deadline exceeded")
+        return max(0.05, min(base, remaining))
+    return max(0.05, base)
+
+
+@contextlib.contextmanager
+def _deliverable_lock(deliverable_id: str, timeout_sec: float | None = None) -> Iterator[None]:
+    """Serialize read-modify-write Base operations per deliverable_id via local flock."""
+    lock_dir = Path(os.environ.get("FLOW_LOCK_DIR", "/tmp/flow-feishu-locks")).expanduser()
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(deliverable_id.encode("utf-8")).hexdigest()[:24]
+    lock_path = lock_dir / f"deliverable-{digest}.lock"
+    wait_limit = DEFAULT_LOCK_TIMEOUT_SEC if timeout_sec is None else float(timeout_sec)
+    deadline = time.monotonic() + max(0.0, wait_limit)
+    bounded_by_lark_deadline = False
+    if _ACTIVE_LARK_DEADLINE is not None and _ACTIVE_LARK_DEADLINE < deadline:
+        deadline = _ACTIVE_LARK_DEADLINE
+        bounded_by_lark_deadline = True
+    fh = lock_path.open("a+", encoding="utf-8")
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if bounded_by_lark_deadline:
+                        raise LarkTimeoutError(
+                            f"Operation deadline exceeded waiting for deliverable lock: {deliverable_id}"
+                        )
+                    raise TimeoutError(
+                        f"Timed out waiting {wait_limit:.1f}s for deliverable lock: {deliverable_id}"
+                    )
+                time.sleep(min(0.05, remaining))
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
 
 
 def _load_config() -> dict[str, Any]:
@@ -47,22 +182,43 @@ def _load_config() -> dict[str, Any]:
     raise RuntimeError(f"Flow config not found in: {[str(p) for p in candidates]}")
 
 
-def _run_lark(args: list[str], retry_1254291: bool = True, input_text: str | None = None) -> dict[str, Any]:
+def _run_lark(
+    args: list[str],
+    retry_1254291: bool = True,
+    input_text: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
     cmd = ["lark-cli", *args, "--as", "user"]
-    proc = subprocess.run(cmd, input=input_text, capture_output=True, text=True)
+    eff_timeout = _effective_lark_timeout(timeout)
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        cmd_tag = " ".join(args[:2])
+        raise LarkTimeoutError(
+            f"lark-cli timed out after {eff_timeout:.1f}s: {cmd_tag}"
+        ) from exc
     raw = proc.stdout.strip()
     if not raw:
         raise RuntimeError(f"lark-cli failed (rc={proc.returncode}): {proc.stderr.strip()[:400]}")
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Invalid JSON from lark-cli: {raw[:300]}") from exc
-    if not data.get("ok"):
+        raise RuntimeError(f"Invalid JSON from lark-cli (rc={proc.returncode}): {raw[:300]}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Unexpected JSON payload from lark-cli (rc={proc.returncode}): {raw[:300]}")
+    if not data.get("ok") or proc.returncode != 0:
         err_blob = json.dumps(data, ensure_ascii=False)
         if retry_1254291 and "1254291" in err_blob:
-            time.sleep(0.8)
-            return _run_lark(args, retry_1254291=False, input_text=input_text)
-        raise RuntimeError(f"lark-cli error: {err_blob[:400]}")
+            _sleep_bounded(0.8)
+            return _run_lark(args, retry_1254291=False, input_text=input_text, timeout=timeout)
+        detail = err_blob if not data.get("ok") else (proc.stderr.strip() or err_blob)
+        raise RuntimeError(f"lark-cli error (rc={proc.returncode}): {detail[:400]}")
     return data
 
 
@@ -379,7 +535,7 @@ def _write_workspace_source_index(
     return {"written": True, "target": workspace_url}
 
 
-def _find_heading_and_is_last(doc_url: str, heading_text: str) -> tuple[str | None, bool]:
+def _find_all_heading_ids(doc_url: str, heading_text: str) -> list[tuple[str, bool]]:
     res = _run_lark([
         "docs", "+fetch", "--doc", doc_url,
         "--scope", "outline", "--max-depth", "2",
@@ -387,11 +543,19 @@ def _find_heading_and_is_last(doc_url: str, heading_text: str) -> tuple[str | No
     ])
     xml_out = str(((res.get("data") or {}).get("document") or {}).get("content") or "")
     matches = list(re.finditer(r'<(h[12])\s+id="([^"]+)"[^>]*>(.*?)</\1>', xml_out, re.S))
+    found: list[tuple[str, bool]] = []
     for idx, m in enumerate(matches):
         plain = re.sub(r"<[^>]+>", "", m.group(3)).strip()
         if plain == heading_text:
-            return m.group(2), (idx == len(matches) - 1)
-    return None, True
+            found.append((m.group(2), idx == len(matches) - 1))
+    return found
+
+
+def _find_heading_and_is_last(doc_url: str, heading_text: str) -> tuple[str | None, bool]:
+    found = _find_all_heading_ids(doc_url, heading_text)
+    if not found:
+        return None, True
+    return found[0]
 
 
 def _section_top_block_range(doc_url: str, start_id: str) -> tuple[str, str] | None:
@@ -408,10 +572,11 @@ def _section_top_block_range(doc_url: str, start_id: str) -> tuple[str, str] | N
     try:
         root = ET.fromstring(frag)
     except ET.ParseError:
-        return (start_id, start_id)
+        # Fail closed on malformed XML so we never orphan section body blocks by deleting only start_id.
+        return None
     ids = [child.attrib["id"] for child in root if child.attrib.get("id")]
     if not ids:
-        return (start_id, start_id)
+        return None
     return (ids[0], ids[-1])
 
 
@@ -419,94 +584,140 @@ def _upsert_alignment_section(doc_url: str, heading_text: str, body_md: str) -> 
     clean_body = re.sub(r"^#{1,3}\s+.*\n+", "", body_md.strip(), count=1) if body_md.strip().startswith(f"## {heading_text}") else body_md.strip()
     md_payload = f"## {heading_text}\n\n{clean_body}\n"
 
-    h_id, is_last = _find_heading_and_is_last(doc_url, heading_text)
+    all_matches = _find_all_heading_ids(doc_url, heading_text)
+    if len(all_matches) > 1:
+        raise PartialWriteError(
+            f"Duplicate alignment headings {heading_text!r} found in {doc_url} (count={len(all_matches)}); "
+            f"refusing overwrite or silent fallback"
+        )
+    h_id, is_last = all_matches[0] if all_matches else (None, True)
     if h_id is None:
+        try:
+            _run_lark(
+                ["docs", "+update", "--doc", doc_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
+                input_text=md_payload,
+            )
+        except LarkTimeoutError:
+            raise
+        except Exception as exc:
+            if _is_readonly_permission_error(exc):
+                raise PrdFallbackAllowedError(str(exc)) from exc
+            raise
+        return {"action": "appended", "target": doc_url, "heading": heading_text}
+
+    if not is_last:
+        raise PrdFallbackAllowedError(
+            f"Alignment heading {heading_text!r} exists but is not the last chapter; refusing to overwrite neighboring chapters"
+        )
+
+    rng = _section_top_block_range(doc_url, h_id)
+    if rng is None:
+        raise RuntimeError(f"Cannot resolve block range for existing alignment heading {heading_text!r}")
+
+    # Append new section BEFORE deleting the previous section so an append failure never deletes PRD history.
+    try:
         _run_lark(
             ["docs", "+update", "--doc", doc_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
             input_text=md_payload,
         )
-        return {"action": "appended", "target": doc_url, "heading": heading_text}
+    except LarkTimeoutError:
+        raise
+    except Exception as exc:
+        if _is_readonly_permission_error(exc):
+            raise PrdFallbackAllowedError(str(exc)) from exc
+        raise
 
-    if not is_last:
-        raise RuntimeError(f"Alignment heading {heading_text!r} exists but is not the last chapter; refusing to overwrite neighboring chapters")
+    # Verify the appended replacement heading actually landed before removing the old chapter.
+    try:
+        after_headings = _find_all_heading_ids(doc_url, heading_text)
+    except Exception as exc:
+        raise PartialWriteError(
+            f"Appended replacement section {heading_text!r} to {doc_url} but failed to verify readback before deleting old blocks: {exc}"
+        ) from exc
+    if not any(hid != h_id for hid, _ in after_headings):
+        raise PartialWriteError(
+            f"Post-append verification did not observe a new {heading_text!r} heading in {doc_url}; "
+            f"refusing to delete previous blocks ({rng[0]}..{rng[1]})"
+        )
 
-    rng = _section_top_block_range(doc_url, h_id)
-    if rng is not None:
-        first_id, last_id = rng
+    first_id, last_id = rng
+    try:
         if first_id == last_id:
             _run_lark(["docs", "+update", "--doc", doc_url, "--command", "block_delete", "--block-id", first_id, "--format", "json"])
         else:
             _run_lark(["docs", "+update", "--doc", doc_url, "--command", "block_delete", "--start-block-id", first_id, "--end-block-id", last_id, "--format", "json"])
-    _run_lark(
-        ["docs", "+update", "--doc", doc_url, "--command", "append", "--doc-format", "markdown", "--format", "json", "--content", "-"],
-        input_text=md_payload,
-    )
+    except Exception as exc:
+        raise PartialWriteError(
+            f"Appended replacement section {heading_text!r} to {doc_url} but failed to remove previous blocks "
+            f"({first_id}..{last_id}): {exc}"
+        ) from exc
     return {"action": "replaced", "target": doc_url, "heading": heading_text}
 
 
 def cmd_init(args: argparse.Namespace) -> int:
     cfg = _load_config()
-    rec = _get_record(cfg, args.deliverable_id)
-    if rec is not None:
+    with _deliverable_lock(args.deliverable_id):
+        rec = _get_record(cfg, args.deliverable_id)
+        if rec is not None:
+            src_info = None
+            if rec.get("workspace_url") and (args.prd_url or args.meeting_url or args.source_text):
+                src_info = _write_workspace_source_index(
+                    rec["workspace_url"],
+                    args.deliverable_id,
+                    rec.get("req_id") or args.req_id,
+                    prd_url=args.prd_url,
+                    meeting_url=args.meeting_url,
+                    source_text=args.source_text,
+                )
+            out: dict[str, Any] = {"ok": True, "created": False, "record": rec}
+            if src_info is not None:
+                out["source_index"] = src_info
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+
+        node_title = f"{args.deliverable_id} {args.title}".strip()
+        node = _find_or_create_child(
+            cfg["space_id"], cfg["active_folder_node_token"], node_title, ensure=True
+        )
+        raw_url = _strip_md_link(node.get("url"))
+        if not raw_url:
+            raise RuntimeError("Created wiki node has no URL")
+        # Preserve tenant domain from active_folder_url when node-create omits full host.
+        if raw_url.startswith("https://feishu.cn/wiki/") and cfg.get("active_folder_url", "").startswith("https://"):
+            host = cfg["active_folder_url"].split("/wiki/", 1)[0]
+            raw_url = f"{host}/wiki/{node['node_token']}"
+
+        payload = json.dumps({
+            "create_records": [{
+                "deliverable_id": args.deliverable_id,
+                "req_id": args.req_id,
+                "title": args.title,
+                "status": ["DESIGN"],
+                "workspace_url": raw_url,
+            }]
+        }, ensure_ascii=False)
+        _run_lark([
+            "base", "+record-batch-create",
+            "--base-token", cfg["base_token"],
+            "--table-id", cfg["table_id"],
+            "--json", payload,
+        ])
         src_info = None
-        if rec.get("workspace_url") and (args.prd_url or args.meeting_url or args.source_text):
+        if args.prd_url or args.meeting_url or args.source_text:
             src_info = _write_workspace_source_index(
-                rec["workspace_url"],
+                raw_url,
                 args.deliverable_id,
-                rec.get("req_id") or args.req_id,
+                args.req_id,
                 prd_url=args.prd_url,
                 meeting_url=args.meeting_url,
                 source_text=args.source_text,
             )
-        out: dict[str, Any] = {"ok": True, "created": False, "record": rec}
+        created = _get_record(cfg, args.deliverable_id)
+        out = {"ok": True, "created": True, "record": created}
         if src_info is not None:
             out["source_index"] = src_info
         print(json.dumps(out, ensure_ascii=False))
         return 0
-
-    node_title = f"{args.deliverable_id} {args.title}".strip()
-    node = _find_or_create_child(
-        cfg["space_id"], cfg["active_folder_node_token"], node_title, ensure=True
-    )
-    raw_url = _strip_md_link(node.get("url"))
-    if not raw_url:
-        raise RuntimeError("Created wiki node has no URL")
-    # Preserve tenant domain from active_folder_url when node-create omits full host.
-    if raw_url.startswith("https://feishu.cn/wiki/") and cfg.get("active_folder_url", "").startswith("https://"):
-        host = cfg["active_folder_url"].split("/wiki/", 1)[0]
-        raw_url = f"{host}/wiki/{node['node_token']}"
-
-    payload = json.dumps({
-        "create_records": [{
-            "deliverable_id": args.deliverable_id,
-            "req_id": args.req_id,
-            "title": args.title,
-            "status": ["DESIGN"],
-            "workspace_url": raw_url,
-        }]
-    }, ensure_ascii=False)
-    _run_lark([
-        "base", "+record-batch-create",
-        "--base-token", cfg["base_token"],
-        "--table-id", cfg["table_id"],
-        "--json", payload,
-    ])
-    src_info = None
-    if args.prd_url or args.meeting_url or args.source_text:
-        src_info = _write_workspace_source_index(
-            raw_url,
-            args.deliverable_id,
-            args.req_id,
-            prd_url=args.prd_url,
-            meeting_url=args.meeting_url,
-            source_text=args.source_text,
-        )
-    created = _get_record(cfg, args.deliverable_id)
-    out = {"ok": True, "created": True, "record": created}
-    if src_info is not None:
-        out["source_index"] = src_info
-    print(json.dumps(out, ensure_ascii=False))
-    return 0
 
 
 def cmd_sync_decisions(args: argparse.Namespace) -> int:
@@ -521,7 +732,8 @@ def cmd_sync_decisions(args: argparse.Namespace) -> int:
         res = _upsert_alignment_section(target_doc, heading, body_md)
         print(json.dumps({"ok": True, "written_to": "prd", **res}, ensure_ascii=False))
         return 0
-    except Exception as exc:
+    except PrdFallbackAllowedError as exc:
+        # Fallback ONLY for confirmed pre-mutation read-only/permission or non-last-chapter refusals.
         fb = _strip_md_link(args.fallback_doc) if args.fallback_doc else None
         if not fb:
             raise
@@ -535,21 +747,21 @@ def cmd_sync_decisions(args: argparse.Namespace) -> int:
         return 0
 
 
-def cmd_patch(args: argparse.Namespace) -> int:
-    partial_target_used = any(
-        v is not None for v in (args.branch, args.feature_sha, args.verified_sha, args.deploy_sha)
-    )
-    if partial_target_used and not args.repo:
-        raise ValueError("--branch/--feature-sha/--verified-sha/--deploy-sha require --repo <repo>")
-    if partial_target_used and args.targets is not None:
-        raise ValueError("Cannot combine full --targets overwrite with partial --repo target flags")
-
-    cfg = _load_config()
-    rec = _get_record(cfg, args.deliverable_id)
-    if rec is None:
-        raise RuntimeError(f"Record not found: {args.deliverable_id}")
-
-    repo_scope = args.repo.strip() if args.repo and args.repo.strip() else None
+def _compute_patch_fields(
+    rec: dict[str, Any],
+    args: argparse.Namespace,
+    repo_scope: str | None,
+    partial_target_used: bool,
+) -> dict[str, Any]:
+    current_status = str(rec.get("status") or "").strip().upper()
+    allow_reopen = bool(getattr(args, "allow_reopen", False))
+    if current_status in TERMINAL_STATUSES and args.status is not None:
+        target_status = args.status.strip().upper()
+        if target_status != current_status and not allow_reopen:
+            raise RuntimeError(
+                f"Refusing to downgrade/transition terminal status {current_status} -> {target_status} "
+                f"for {args.deliverable_id} (pass --allow-reopen to explicitly reopen)"
+            )
 
     target_entries = _parse_targets(rec.get("targets"))
 
@@ -624,20 +836,122 @@ def cmd_patch(args: argparse.Namespace) -> int:
         merged = exec_items + rel_items
         fields["blocker"] = "\n".join(merged) if merged else None
 
-    if not fields:
-        print(json.dumps({"ok": True, "updated": False, "record": rec}, ensure_ascii=False))
-        return 0
+    return fields
 
-    payload = json.dumps({"update_records": {rec["record_id"]: fields}}, ensure_ascii=False)
-    _run_lark([
-        "base", "+record-batch-update",
-        "--base-token", cfg["base_token"],
-        "--table-id", cfg["table_id"],
-        "--json", payload,
-    ])
-    updated = _get_record(cfg, args.deliverable_id)
-    print(json.dumps({"ok": True, "updated": True, "patched_fields": sorted(fields.keys()), "record": updated}, ensure_ascii=False))
-    return 0
+
+def _normalize_date_for_compare(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        ts = float(val) / 1000.0 if abs(float(val)) > 1e11 else float(val)
+        return dt.datetime.fromtimestamp(ts, tz=dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.isdigit() and len(s) >= 10:
+        ts = float(s) / 1000.0 if len(s) >= 13 else float(s)
+        return dt.datetime.fromtimestamp(ts, tz=dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
+    m = re.search(r"(\d{4})[-/](\d{2})[-/](\d{2})", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return s
+
+
+def _verify_patch_readback(updated: dict[str, Any] | None, fields: dict[str, Any]) -> bool:
+    if not updated:
+        return False
+    for key, expected in fields.items():
+        actual = updated.get(key)
+        if key == "status":
+            want = expected[0] if isinstance(expected, list) and expected else expected
+            if str(actual or "").strip() != str(want or "").strip():
+                return False
+        elif key in ("targets", "blocker", "impl_ref"):
+            if str(actual or "").strip() != str(expected or "").strip():
+                return False
+        elif key in ("提测日期", "上线日期"):
+            want_date = _normalize_date_for_compare(expected)
+            got_date = _normalize_date_for_compare(actual)
+            if want_date != got_date:
+                return False
+    return True
+
+
+def cmd_patch(args: argparse.Namespace) -> int:
+    partial_target_used = any(
+        v is not None for v in (args.branch, args.feature_sha, args.verified_sha, args.deploy_sha)
+    )
+    if partial_target_used and not args.repo:
+        raise ValueError("--branch/--feature-sha/--verified-sha/--deploy-sha require --repo <repo>")
+    if partial_target_used and args.targets is not None:
+        raise ValueError("Cannot combine full --targets overwrite with partial --repo target flags")
+
+    cfg = _load_config()
+    repo_scope = args.repo.strip() if args.repo and args.repo.strip() else None
+
+    with _deliverable_lock(args.deliverable_id):
+        last_err: Exception | None = None
+        for attempt in range(1, PATCH_MAX_ATTEMPTS + 1):
+            rec = _get_record(cfg, args.deliverable_id)
+            if rec is None:
+                raise RuntimeError(f"Record not found: {args.deliverable_id}")
+
+            fields = _compute_patch_fields(rec, args, repo_scope, partial_target_used)
+            if not fields:
+                print(json.dumps({"ok": True, "updated": False, "record": rec}, ensure_ascii=False))
+                return 0
+
+            payload = json.dumps({"update_records": {rec["record_id"]: fields}}, ensure_ascii=False)
+            try:
+                # Disable blind 1254291 retry inside _run_lark so contention always re-reads & re-merges fresh state.
+                _run_lark([
+                    "base", "+record-batch-update",
+                    "--base-token", cfg["base_token"],
+                    "--table-id", cfg["table_id"],
+                    "--json", payload,
+                ], retry_1254291=False)
+            except LarkTimeoutError as exc:
+                # Reconcile remote state once; fail closed if unconfirmed to prevent an overlapping late write clobber.
+                reconciled = _get_record(cfg, args.deliverable_id)
+                if _verify_patch_readback(reconciled, fields):
+                    print(json.dumps({
+                        "ok": True,
+                        "updated": True,
+                        "reconciled_after_timeout": True,
+                        "patched_fields": sorted(fields.keys()),
+                        "record": reconciled,
+                    }, ensure_ascii=False))
+                    return 0
+                raise LarkTimeoutError(
+                    f"Write timed out and remote readback did not confirm patch for {args.deliverable_id}; "
+                    f"refusing automatic retry to avoid overlapping clobber ({exc})"
+                ) from exc
+            except RuntimeError as exc:
+                if "1254291" in str(exc) and attempt < PATCH_MAX_ATTEMPTS:
+                    last_err = exc
+                    _sleep_bounded(0.4 * attempt)
+                    continue
+                raise
+
+            updated = _get_record(cfg, args.deliverable_id)
+            if _verify_patch_readback(updated, fields):
+                print(json.dumps({
+                    "ok": True,
+                    "updated": True,
+                    "patched_fields": sorted(fields.keys()),
+                    "record": updated,
+                }, ensure_ascii=False))
+                return 0
+
+            last_err = RuntimeError(
+                f"Readback verification mismatch for {args.deliverable_id} on attempt {attempt} "
+                f"(fields={sorted(fields.keys())})"
+            )
+            if attempt < PATCH_MAX_ATTEMPTS:
+                _sleep_bounded(0.3 * attempt)
+                continue
+
+        raise last_err or RuntimeError(f"Patch failed after {PATCH_MAX_ATTEMPTS} attempts: {args.deliverable_id}")
 
 
 def cmd_find_child(args: argparse.Namespace) -> int:
@@ -712,8 +1026,16 @@ def _sha_matches(a: str, b: str) -> bool:
 
 
 def _git_out(repo_dir: Path, git_args: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(["git", "-C", str(repo_dir), *git_args], capture_output=True, text=True)
-    return proc.returncode, proc.stdout.strip()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), *git_args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return proc.returncode, proc.stdout.strip()
+    except subprocess.TimeoutExpired:
+        return -1, ""
 
 
 def _resolve_local_repo(repo_name: str, search_roots: list[Path]) -> Path | None:
@@ -731,10 +1053,7 @@ def _resolve_local_repo(repo_name: str, search_roots: list[Path]) -> Path | None
 
 
 def _fetch_latest_doc_rev(doc_url: str) -> str | None:
-    try:
-        res = _run_lark(["docs", "+fetch", "--doc", doc_url, "--scope", "outline", "--max-depth", "1"])
-    except Exception:
-        return None
+    res = _run_lark(["docs", "+fetch", "--doc", doc_url, "--scope", "outline", "--max-depth", "1"])
     data = res.get("data") or {}
     rev = data.get("revision_id")
     if rev is None and isinstance(data.get("document"), dict):
@@ -803,9 +1122,17 @@ def _reconcile_record(
     if check_rev and rec.get("impl_ref"):
         for m in IMPL_REV_RE.finditer(str(rec["impl_ref"])):
             doc_url, locked_rev = m.group(1), m.group(2)
-            latest_rev = _fetch_latest_doc_rev(doc_url)
-            if latest_rev and latest_rev != locked_rev:
-                signals.append(f"IMPL_REV_DRIFT({locked_rev}->{latest_rev})")
+            try:
+                latest_rev = _fetch_latest_doc_rev(doc_url)
+            except LarkTimeoutError:
+                signals.append(f"IMPL_REV_CHECK_TIMEOUT(locked={locked_rev})")
+            except Exception:
+                signals.append(f"IMPL_REV_CHECK_FAILED(locked={locked_rev})")
+            else:
+                if latest_rev is None:
+                    signals.append(f"IMPL_REV_CHECK_MISSING(locked={locked_rev})")
+                elif latest_rev != locked_rev:
+                    signals.append(f"IMPL_REV_DRIFT({locked_rev}->{latest_rev})")
 
     non_release_signals = [s for s in signals if not s.startswith("RELEASE_BLOCKER(")]
     if exec_b:
@@ -894,6 +1221,7 @@ def main() -> int:
     p_patch.add_argument("--clear-exec-blocker", action="store_true", help="Clear execution blockers (scoped to --repo when set; preserves [上线阻塞])")
     p_patch.add_argument("--add-release-blocker", default=None, help="Append persistent [上线阻塞] line")
     p_patch.add_argument("--clear-release-blocker", action="store_true", help="Clear [上线阻塞] lines once verified resolved")
+    p_patch.add_argument("--allow-reopen", action="store_true", help="Explicitly authorize transitioning out of CLOSED/CANCELLED/RELEASED")
     p_patch.set_defaults(func=cmd_patch)
 
     p_fc = sub.add_parser("find-child", help="Find (or with --ensure create) exact-title child wiki node")
@@ -915,8 +1243,10 @@ def main() -> int:
     p_stat.set_defaults(func=cmd_status)
 
     args = parser.parse_args()
+    total_deadline = float(os.environ.get("FLOW_LARK_DEADLINE_SEC", "90"))
     try:
-        return args.func(args)
+        with lark_timeout_budget(call_timeout=DEFAULT_LARK_TIMEOUT_SEC, total_deadline_sec=total_deadline):
+            return args.func(args)
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

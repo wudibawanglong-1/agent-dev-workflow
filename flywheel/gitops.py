@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -108,6 +109,19 @@ def _build_pr_body(proposal_id: str, ev: EvalResult, diff_stat: str) -> str:
     return body
 
 
+def _resolve_verified_origin_main(repo: Path, *, fetch: bool) -> Tuple[bool, str, str]:
+    """Fetch (when requested) and resolve verified refs/remotes/origin/main commit SHA."""
+    if fetch:
+        f_res = _run(["git", "fetch", "origin", "main"], cwd=repo, timeout=45)
+        if f_res.returncode != 0:
+            return False, "", f"fetch_origin_main_failed:{f_res.stderr[:200]}"
+    rev = _run(["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], cwd=repo)
+    sha = rev.stdout.strip()
+    if rev.returncode != 0 or not sha:
+        return False, "", f"origin_main_unverified:{rev.stderr[:200]}"
+    return True, sha, ""
+
+
 def create_proposal_pr(
     cfg: AppConfig,
     proposal_id: str,
@@ -115,18 +129,29 @@ def create_proposal_pr(
     *,
     dry_run: bool = False,
 ) -> PatchResult:
-    """Apply evaluator patch in an isolated worktree, run tests + privacy gate, push & open GitHub PR."""
+    """Apply evaluator patch in an isolated worktree pinned to verified origin/main, run tests + privacy gate, push & open GitHub PR."""
     repo = cfg.repo_root
-    head_res = _run(["git", "rev-parse", "HEAD"], cwd=repo)
-    base_sha = head_res.stdout.strip()
+    ok_base, base_sha, base_err = _resolve_verified_origin_main(repo, fetch=not dry_run)
+    if not ok_base:
+        return PatchResult(ok=False, status="blocked", detail=base_err)
     branch = f"flywheel/{proposal_id.lower()}-{ev.root_cause[:28]}"
-    wt = cfg.state_dir / "worktrees" / proposal_id
-    if wt.exists():
-        _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
-        shutil.rmtree(wt, ignore_errors=True)
-
-    add_res = _run(["git", "worktree", "add", "-B", branch, str(wt), "HEAD"], cwd=repo)
+    tmp_parent: Optional[Path] = None
+    if dry_run:
+        wt_root = cfg.state_dir / "worktrees"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        tmp_parent = Path(tempfile.mkdtemp(prefix=f"dryrun-{proposal_id}-", dir=str(wt_root)))
+        wt = tmp_parent / "wt"
+        add_cmd = ["git", "worktree", "add", "--detach", str(wt), base_sha]
+    else:
+        wt = cfg.state_dir / "worktrees" / proposal_id
+        if wt.exists():
+            _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
+            shutil.rmtree(wt, ignore_errors=True)
+        add_cmd = ["git", "worktree", "add", "-B", branch, str(wt), base_sha]
+    add_res = _run(add_cmd, cwd=repo)
     if add_res.returncode != 0:
+        if tmp_parent is not None:
+            shutil.rmtree(tmp_parent, ignore_errors=True)
         return PatchResult(ok=False, status="error", base_sha=base_sha, detail=add_res.stderr[:240])
 
     try:
@@ -193,13 +218,16 @@ def create_proposal_pr(
         )
     finally:
         _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
-        if dry_run:
-            _run(["git", "branch", "-D", branch], cwd=repo)
+        if tmp_parent is not None:
+            shutil.rmtree(tmp_parent, ignore_errors=True)
 
 
-def sync_from_origin(cfg: AppConfig, store: StateStore) -> SyncResult:
+def sync_from_origin(cfg: AppConfig, store: StateStore, *, dry_run: bool = False) -> SyncResult:
     """Safely poll merged PRs and ff-only sync ~/agent-dev-workflow without EVER clobbering Mode B edits."""
     repo = cfg.repo_root
+    if dry_run:
+        head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+        return SyncResult(status="dry_run_skipped", synced_sha=head_sha, detail="dry_run")
     newly_merged: List[str] = []
 
     # 1. Reconcile open PRs on GitHub
@@ -291,15 +319,28 @@ def create_revert_pr(cfg: AppConfig, store: StateStore, proposal_id: str, *, dry
         return PatchResult(ok=False, status="error", detail=f"proposal_not_merged:{proposal_id}")
 
     repo = cfg.repo_root
+    ok_base, origin_sha, base_err = _resolve_verified_origin_main(repo, fetch=not dry_run)
+    if not ok_base:
+        return PatchResult(ok=False, status="error", detail=base_err)
     msha = prop["merged_sha"]
     branch = f"flywheel/revert-{proposal_id.lower()}"
-    wt = cfg.state_dir / "worktrees" / f"revert-{proposal_id}"
-    if wt.exists():
-        _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
-        shutil.rmtree(wt, ignore_errors=True)
-
-    add_res = _run(["git", "worktree", "add", "-B", branch, str(wt), "origin/main"], cwd=repo)
+    tmp_parent: Optional[Path] = None
+    if dry_run:
+        wt_root = cfg.state_dir / "worktrees"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        tmp_parent = Path(tempfile.mkdtemp(prefix=f"dryrun-revert-{proposal_id}-", dir=str(wt_root)))
+        wt = tmp_parent / "wt"
+        add_cmd = ["git", "worktree", "add", "--detach", str(wt), origin_sha]
+    else:
+        wt = cfg.state_dir / "worktrees" / f"revert-{proposal_id}"
+        if wt.exists():
+            _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
+            shutil.rmtree(wt, ignore_errors=True)
+        add_cmd = ["git", "worktree", "add", "-B", branch, str(wt), origin_sha]
+    add_res = _run(add_cmd, cwd=repo)
     if add_res.returncode != 0:
+        if tmp_parent is not None:
+            shutil.rmtree(tmp_parent, ignore_errors=True)
         return PatchResult(ok=False, status="error", detail=add_res.stderr[:240])
 
     try:
@@ -331,5 +372,5 @@ def create_revert_pr(cfg: AppConfig, store: StateStore, proposal_id: str, *, dry
         return PatchResult(ok=True, status="pr_open", branch=branch, pr_number=pr_num, pr_url=pr_url)
     finally:
         _run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
-        if dry_run:
-            _run(["git", "branch", "-D", branch], cwd=repo)
+        if tmp_parent is not None:
+            shutil.rmtree(tmp_parent, ignore_errors=True)

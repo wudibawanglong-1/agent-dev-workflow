@@ -30,6 +30,9 @@ WORKFLOW_REPO_ROOT = SCRIPT_DIR.parents[3]
 
 
 def _load_sibling(name: str, path: Path):
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -46,6 +49,8 @@ orch_stats = _load_sibling(
 
 DEFAULT_METRICS_TABLE_NAME = "交付度量"
 LEDGER_DECISION_RE = re.compile(r"`(FIX|SIMPLIFY|WONT_FIX)`")
+DEFAULT_METRICS_LARK_TIMEOUT_SEC = float(os.environ.get("FLOW_METRICS_LARK_TIMEOUT_SEC", "12"))
+DEFAULT_METRICS_DEADLINE_SEC = float(os.environ.get("FLOW_METRICS_DEADLINE_SEC", "25"))
 
 METRICS_TABLE_FIELDS: list[dict[str, Any]] = [
     {"name": "deliverable_id", "type": "text", "description": "独立发版交付单元唯一键（与需求台账 1:1 对齐）"},
@@ -177,12 +182,16 @@ def ensure_metrics_table(cfg: dict[str, Any], table_name: str | None = None, per
 
 
 def _current_workflow_sha(repo_root: Path = WORKFLOW_REPO_ROOT) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--short=7", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "unknown"
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
 
 
@@ -303,6 +312,87 @@ def _list_metrics_records(base_token: str, metrics_table_id: str, limit: int = 2
     return [_metrics_row_to_dict(data, i) for i in range(len(rows))]
 
 
+def _aggregate_deliverable_readonly(deliverable_id: str, db_path: Path | None = None) -> dict[str, Any]:
+    """Strictly read-only aggregation of orch-metrics SQLite (no file creation or schema migration)."""
+    empty: dict[str, Any] = {
+        "deliverable_id": deliverable_id,
+        "runs": 0,
+        "sessions": 0,
+        "ok_runs": 0,
+        "failed_runs": 0,
+        "duration_minutes": 0.0,
+        "total_tokens": 0,
+        "agy_tokens": 0,
+        "gpt_tokens": 0,
+        "carbon_tokens": 0,
+    }
+    target = orch_stats.resolve_db_path(db_path)
+    if not target.is_file():
+        return empty
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "deliverable_id" not in cols:
+            return empty
+        run_row = conn.execute(
+            """
+            SELECT COUNT(*),
+                   COALESCE(SUM(CASE WHEN exit_code = 0 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN exit_code != 0 OR exit_code IS NULL THEN 1 ELSE 0 END), 0),
+                   ROUND(COALESCE(SUM(duration_seconds), 0) / 60.0, 1)
+            FROM runs
+            WHERE deliverable_id = ?
+            """,
+            (deliverable_id,),
+        ).fetchone()
+        if not run_row or run_row[0] == 0:
+            return empty
+
+        delta_expr = (
+            "COALESCE(MAX(CASE WHEN COALESCE(tokens_is_delta, 0) = 0 THEN COALESCE(total_tokens, 0) END), 0) "
+            "+ COALESCE(SUM(CASE WHEN tokens_is_delta = 1 THEN COALESCE(total_tokens, 0) ELSE 0 END), 0)"
+            if "tokens_is_delta" in cols
+            else "COALESCE(MAX(COALESCE(total_tokens, 0)), 0)"
+        )
+        sess_rows = conn.execute(
+            f"""
+            SELECT runner,
+                   LOWER(COALESCE(MAX(model), '')) AS model_lc,
+                   CASE WHEN session_id IS NOT NULL AND TRIM(session_id) != '' THEN TRIM(session_id) ELSE '__row_' || id END AS sid_key,
+                   CASE
+                       WHEN runner = 'claude' THEN SUM(COALESCE(total_tokens, 0))
+                       ELSE {delta_expr}
+                   END AS tot_tok
+            FROM runs
+            WHERE deliverable_id = ?
+            GROUP BY runner, sid_key
+            """,
+            (deliverable_id,),
+        ).fetchall()
+        tot_tok = sum(int(r[3] or 0) for r in sess_rows)
+        agy_tok = sum(int(r[3] or 0) for r in sess_rows if r[0] == "agy")
+        gpt_tok = sum(int(r[3] or 0) for r in sess_rows if r[0] == "gpt")
+        carbon_tok = sum(int(r[3] or 0) for r in sess_rows if "carbon" in (r[1] or ""))
+        return {
+            "deliverable_id": deliverable_id,
+            "runs": int(run_row[0]),
+            "sessions": len(sess_rows),
+            "ok_runs": int(run_row[1]),
+            "failed_runs": int(run_row[2]),
+            "duration_minutes": float(run_row[3] or 0.0),
+            "total_tokens": tot_tok,
+            "agy_tokens": agy_tok,
+            "gpt_tokens": gpt_tok,
+            "carbon_tokens": carbon_tok,
+        }
+    except Exception:
+        return empty
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def collect_local_metrics(
     deliverable_id: str,
     *,
@@ -310,13 +400,18 @@ def collect_local_metrics(
     orch_db: Path | None = None,
     flywheel_db: Path | None = None,
     extra_ledgers: list[Path] | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     title = str((ledger_record or {}).get("title") or deliverable_id)
     req_id = str((ledger_record or {}).get("req_id") or "")
     targets = flow_feishu._parse_targets((ledger_record or {}).get("targets"))
     branches = [e["branch"] for e in targets if "repo" in e and e.get("branch")]
 
-    telem = orch_stats.aggregate_deliverable(deliverable_id, db_path=orch_db)
+    telem = (
+        _aggregate_deliverable_readonly(deliverable_id, db_path=orch_db)
+        if read_only
+        else orch_stats.aggregate_deliverable(deliverable_id, db_path=orch_db)
+    )
     fixes, wont_fix = _scan_review_ledgers(deliverable_id, extra_ledgers=extra_ledgers)
     denom = fixes + wont_fix
     fp_rate = round(wont_fix / denom, 4) if denom > 0 else 0.0
@@ -502,7 +597,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     except Exception:
         pass
     ledgers = [Path(p).expanduser() for p in (args.ledger or [])]
-    data = collect_local_metrics(args.deliverable_id, ledger_record=ledger_rec, extra_ledgers=ledgers)
+    data = collect_local_metrics(args.deliverable_id, ledger_record=ledger_rec, extra_ledgers=ledgers, read_only=True)
     print(json.dumps({"ok": True, "metrics": data}, ensure_ascii=False, indent=2))
     return 0
 
@@ -559,54 +654,93 @@ def _spawn_post_flow_flywheel(
         return False
 
 
+def _find_metrics_table_id(cfg: dict[str, Any], table_name: str | None = None) -> str | None:
+    """Read-only lookup of existing metrics table_id without creating tables or writing config."""
+    base_token = cfg["base_token"]
+    want_name = (table_name or cfg.get("metrics_table_name") or DEFAULT_METRICS_TABLE_NAME).strip()
+    configured_id = str(cfg.get("metrics_table_id") or "").strip()
+    for t in _list_base_tables(base_token):
+        tid = str(t.get("table_id") or t.get("id") or "").strip()
+        tname = str(t.get("name") or "").strip()
+        if (configured_id and tid == configured_id) or (tname == want_name and tid):
+            return tid
+    return None
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
-    _, cfg = _load_config_with_path()
-    tbl = ensure_metrics_table(cfg)
-    metrics_tid = tbl["table_id"]
-    ledger_rec = flow_feishu._get_record(cfg, args.deliverable_id)
-    ledgers = [Path(p).expanduser() for p in (args.ledger or [])]
-    collected = collect_local_metrics(args.deliverable_id, ledger_record=ledger_rec, extra_ledgers=ledgers)
-    existing = _get_metrics_record(cfg["base_token"], metrics_tid, args.deliverable_id)
-    fields = build_upsert_fields(collected, existing, args)
-
-    if args.dry_run:
-        print(json.dumps({"ok": True, "dry_run": True, "table_id": metrics_tid, "fields": fields}, ensure_ascii=False, indent=2))
-        return 0
-
-    if existing and existing.get("record_id"):
-        payload = json.dumps({"update_records": {existing["record_id"]: fields}}, ensure_ascii=False)
-        flow_feishu._run_lark([
-            "base", "+record-batch-update",
-            "--base-token", cfg["base_token"],
-            "--table-id", metrics_tid,
-            "--json", payload,
-        ])
-        action = "updated"
-    else:
-        payload = json.dumps({"create_records": [fields]}, ensure_ascii=False)
-        flow_feishu._run_lark([
-            "base", "+record-batch-create",
-            "--base-token", cfg["base_token"],
-            "--table-id", metrics_tid,
-            "--json", payload,
-        ])
-        action = "created"
-
-    flywheel_spawned = False
-    if not args.no_flywheel:
-        stage_val = fields["stage"][0] if isinstance(fields.get("stage"), list) and fields["stage"] else "TESTING"
-        flywheel_spawned = _spawn_post_flow_flywheel(
-            args.deliverable_id, stage_val, fields, collected, ledger_rec
+    call_timeout = float(os.environ.get("FLOW_METRICS_LARK_TIMEOUT_SEC", str(DEFAULT_METRICS_LARK_TIMEOUT_SEC)))
+    total_deadline = float(os.environ.get("FLOW_METRICS_DEADLINE_SEC", str(DEFAULT_METRICS_DEADLINE_SEC)))
+    with flow_feishu.lark_timeout_budget(
+        call_timeout=call_timeout,
+        total_deadline_sec=total_deadline,
+    ):
+        _, cfg = _load_config_with_path()
+        ledger_rec = flow_feishu._get_record(cfg, args.deliverable_id)
+        ledgers = [Path(p).expanduser() for p in (args.ledger or [])]
+        collected = collect_local_metrics(
+            args.deliverable_id,
+            ledger_record=ledger_rec,
+            extra_ledgers=ledgers,
+            read_only=bool(args.dry_run),
         )
 
-    print(json.dumps({
-        "ok": True,
-        "action": action,
-        "table_id": metrics_tid,
-        "flywheel_spawned": flywheel_spawned,
-        "fields": fields,
-    }, ensure_ascii=False))
-    return 0
+        if args.dry_run:
+            # Strict read-only dry-run: discover existing table if present, never create table or persist config.
+            metrics_tid = _find_metrics_table_id(cfg)
+            existing = (
+                _get_metrics_record(cfg["base_token"], metrics_tid, args.deliverable_id)
+                if metrics_tid
+                else None
+            )
+            fields = build_upsert_fields(collected, existing, args)
+            print(json.dumps({
+                "ok": True,
+                "dry_run": True,
+                "table_found": bool(metrics_tid),
+                "table_id": metrics_tid,
+                "fields": fields,
+            }, ensure_ascii=False, indent=2))
+            return 0
+
+        tbl = ensure_metrics_table(cfg)
+        metrics_tid = tbl["table_id"]
+        existing = _get_metrics_record(cfg["base_token"], metrics_tid, args.deliverable_id)
+        fields = build_upsert_fields(collected, existing, args)
+
+        if existing and existing.get("record_id"):
+            payload = json.dumps({"update_records": {existing["record_id"]: fields}}, ensure_ascii=False)
+            flow_feishu._run_lark([
+                "base", "+record-batch-update",
+                "--base-token", cfg["base_token"],
+                "--table-id", metrics_tid,
+                "--json", payload,
+            ])
+            action = "updated"
+        else:
+            payload = json.dumps({"create_records": [fields]}, ensure_ascii=False)
+            flow_feishu._run_lark([
+                "base", "+record-batch-create",
+                "--base-token", cfg["base_token"],
+                "--table-id", metrics_tid,
+                "--json", payload,
+            ])
+            action = "created"
+
+        flywheel_spawned = False
+        if not args.no_flywheel:
+            stage_val = fields["stage"][0] if isinstance(fields.get("stage"), list) and fields["stage"] else "TESTING"
+            flywheel_spawned = _spawn_post_flow_flywheel(
+                args.deliverable_id, stage_val, fields, collected, ledger_rec
+            )
+
+        print(json.dumps({
+            "ok": True,
+            "action": action,
+            "table_id": metrics_tid,
+            "flywheel_spawned": flywheel_spawned,
+            "fields": fields,
+        }, ensure_ascii=False))
+        return 0
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
@@ -685,8 +819,14 @@ def main() -> int:
     p_sum.set_defaults(func=cmd_summary)
 
     args = parser.parse_args()
+    call_timeout = float(os.environ.get("FLOW_METRICS_LARK_TIMEOUT_SEC", str(DEFAULT_METRICS_LARK_TIMEOUT_SEC)))
+    total_deadline = float(os.environ.get("FLOW_METRICS_DEADLINE_SEC", str(DEFAULT_METRICS_DEADLINE_SEC)))
     try:
-        return args.func(args)
+        with flow_feishu.lark_timeout_budget(
+            call_timeout=call_timeout,
+            total_deadline_sec=total_deadline,
+        ):
+            return args.func(args)
     except Exception as exc:
         if getattr(args, "best_effort", False):
             print(json.dumps({"ok": False, "best_effort": True, "warning": str(exc)}, ensure_ascii=False))

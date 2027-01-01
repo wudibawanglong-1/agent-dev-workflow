@@ -18,7 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from flywheel.config import AppConfig, HOME, ensure_state_dirs, load_config
-from flywheel.evaluate import CodexIsolatedEvaluator
+from flywheel.evaluate import CodexIsolatedEvaluator, EvalResult
 from flywheel.gitops import create_proposal_pr, create_revert_pr, sync_from_origin
 from flywheel.notify import (
     MAX_CARD_BYTES,
@@ -29,7 +29,7 @@ from flywheel.notify import (
 )
 from flywheel.privacy import redact_text
 from flywheel.scan import check_dirty_repo, query_orch_telemetry, render_dossier, scan_incremental
-from flywheel.state import StateStore, now_iso
+from flywheel.state import StateStore, now_iso, parse_iso_utc
 from flywheel.watch import build_weekly_digest, evaluate_watches
 import install as installer
 
@@ -64,16 +64,83 @@ def _acquire_lock(lock_path: Path, wait_sec: float = 0.0):
             time.sleep(0.25)
 
 
-def _pick_candidates(store: StateStore, cfg: AppConfig) -> List[Dict]:
+def _ts_gt(ts_a: str, ts_b: str) -> bool:
+    dt_a = parse_iso_utc(ts_a)
+    dt_b = parse_iso_utc(ts_b)
+    if dt_a is not None and dt_b is not None:
+        return dt_a > dt_b
+    return bool(ts_a and ts_b and ts_a > ts_b)
+
+
+def _daily_fingerprint(run: Dict) -> str:
+    """Proposal deduplication fingerprint (groups recurring pattern across sessions)."""
+    sig = json.loads(run["signals_json"] or "{}")
+    return hashlib.sha256(
+        f"{run['stage']}:{','.join(sig.get('core_skills', []))}:{','.join(sig.get('flags', []))}".encode()
+    ).hexdigest()[:16]
+
+
+def _daily_retry_key(run: Dict) -> str:
+    """Per-session, per-cursor retry key so exhaustion never blocks unrelated sessions or new steps."""
+    max_step = int(json.loads(run.get("cursor_json") or "{}").get("max_step") or 0)
+    return f"{run['source']}:{run['source_id']}:{max_step}"
+
+
+def _merge_dry_run_runs(db_runs: List[Dict], scanned_records: List[Dict]) -> List[Dict]:
+    """Overlay in-memory dry-run scanned transcripts onto DB runs without writing SQLite."""
+    by_key: Dict[Tuple[str, str], Dict] = {
+        (str(r["source"]), str(r["source_id"])): dict(r) for r in db_runs
+    }
+    for rec in scanned_records:
+        key = (str(rec["source"]), str(rec["source_id"]))
+        prev = by_key.get(key)
+        if prev is None:
+            if rec.get("origin") == "combat":
+                by_key[key] = dict(rec)
+            continue
+        if prev.get("origin") == "evaluation" or rec.get("origin") == "evaluation":
+            by_key.pop(key, None)
+            continue
+        new_max = int(json.loads(rec.get("cursor_json") or "{}").get("max_step") or 0)
+        prev_eval_cursor = int(prev.get("evaluated_cursor") or 0)
+        merged = dict(rec)
+        merged["evaluated_cursor"] = prev_eval_cursor
+        if prev.get("status") in ("evaluated", "failed_exhausted") and new_max <= prev_eval_cursor:
+            merged["status"] = prev["status"]
+        by_key[key] = merged
+    return sorted(by_key.values(), key=lambda r: str(r.get("ended_at") or ""), reverse=True)
+
+
+def _safe_evaluate(evaluator: CodexIsolatedEvaluator, dossier: str) -> EvalResult:
+    try:
+        return evaluator.evaluate(dossier)
+    except Exception as exc:
+        return EvalResult(
+            ok=False,
+            failure_kind="evaluator_exception",
+            raw_error=f"{type(exc).__name__}:{exc}"[:400],
+        )
+
+
+def _pick_candidates(
+    store: StateStore,
+    cfg: AppConfig,
+    *,
+    runs_override: Optional[List[Dict]] = None,
+) -> List[Dict]:
     """Select settled high-signal combat runs that have not yet been evaluated."""
     settle_cutoff = (datetime.now(SGT) - timedelta(minutes=cfg.idle_settle_minutes)).isoformat(timespec="seconds")
     now = now_iso()
     candidates: List[Dict] = []
     for status in ("scanned", "retry"):
-        for r in store.list_runs(status=status, limit=100):
-            if status == "retry" and r.get("retry_at") and r["retry_at"] > now:
+        if runs_override is not None:
+            pool = [r for r in runs_override if r.get("status") == status][:100]
+        else:
+            pool = store.list_runs(status=status, limit=100)
+        for r in pool:
+            if status == "retry" and r.get("retry_at") and _ts_gt(str(r["retry_at"]), now):
                 continue
-            if r.get("ended_at") and r["ended_at"] > settle_cutoff:
+            if r.get("ended_at") and _ts_gt(str(r["ended_at"]), settle_cutoff):
                 continue
             sig = json.loads(r["signals_json"] or "{}")
             flags = set(sig.get("flags") or [])
@@ -131,81 +198,157 @@ def cmd_tick(args: argparse.Namespace) -> int:
         store = StateStore(cfg.db_path)
         summary: Dict[str, object] = {"mode": args.mode, "dry_run": args.dry_run}
 
-        # 1. Lightweight PR sync (0-Token)
+        # 1. Lightweight PR sync (0-Token; skipped in --dry-run to keep dry-run strictly read-only)
         if args.mode == "sync":
             if not store.list_proposals(status="pr_open", limit=1):
-                print(json.dumps({"mode": "sync", "skipped": "no_open_prs"}))
+                print(json.dumps({"mode": "sync", "skipped": "no_open_prs", "dry_run": args.dry_run}))
                 return 0
-        sync_res = sync_from_origin(cfg, store)
-        summary["sync"] = sync_res.status
-        if sync_res.status in {"blocked_dirty", "blocked_diverged"} and args.deliver:
-            key = f"sync:{sync_res.status}:{sync_res.synced_sha}"
-            if store.get_kv("last_sync_alert") != key:
-                card = build_status_card(
-                    title="[同步暂停] 本地存在未提交 Mode B 改动",
-                    color="orange",
-                    tag=sync_res.status,
-                    metrics=[("状态", sync_res.status), ("本地 SHA", sync_res.synced_sha[:8]), ("说明", sync_res.detail[:36])],
-                    body_md="检测到 `~/agent-dev-workflow` 存在未提交改动或分支分叉，后台已停手保护现场。\n请运行 `dev-flywheel dirty` 查看并手工整理后再 `dev-flywheel sync`。",
-                    ref="sync",
-                )
-                ok, _ = send_personal_card(cfg, card, key, dry_run=args.dry_run)
-                if ok and not args.dry_run:
-                    store.set_kv("last_sync_alert", key)
+        if args.dry_run:
+            sync_status = "dry_run_skipped"
+            summary["sync"] = sync_status
+        else:
+            sync_res = sync_from_origin(cfg, store)
+            sync_status = sync_res.status
+            summary["sync"] = sync_status
+            if sync_res.status in {"blocked_dirty", "blocked_diverged"} and args.deliver:
+                key = f"sync:{sync_res.status}:{sync_res.synced_sha}"
+                if store.get_kv("last_sync_alert") != key:
+                    card = build_status_card(
+                        title="[同步暂停] 本地存在未提交 Mode B 改动",
+                        color="orange",
+                        tag=sync_res.status,
+                        metrics=[("状态", sync_res.status), ("本地 SHA", sync_res.synced_sha[:8]), ("说明", sync_res.detail[:36])],
+                        body_md="检测到 `~/agent-dev-workflow` 存在未提交改动或分支分叉，后台已停手保护现场。\n请运行 `dev-flywheel dirty` 查看并手工整理后再 `dev-flywheel sync`。",
+                        ref="sync",
+                    )
+                    ok, _ = send_personal_card(cfg, card, key, dry_run=False)
+                    if ok:
+                        store.set_kv("last_sync_alert", key)
         if args.mode == "sync":
             print(json.dumps(summary, ensure_ascii=False))
             return 0
 
-        # 2. 0-Token incremental scan
-        stats = scan_incremental(store, cfg, max_age_days=args.days, dry_run=args.dry_run)
+        # 2. 0-Token incremental scan (collect in-memory records during --dry-run so planning sees fresh transcripts)
+        dry_scanned: List[Dict] = []
+        stats = (
+            scan_incremental(store, cfg, max_age_days=args.days, dry_run=True, out_records=dry_scanned)
+            if args.dry_run
+            else scan_incremental(store, cfg, max_age_days=args.days, dry_run=False)
+        )
         summary["scan"] = stats.__dict__
+        dry_runs: Optional[List[Dict]] = (
+            _merge_dry_run_runs(store.list_runs(exclude_ignored=False, limit=None), dry_scanned)
+            if args.dry_run
+            else None
+        )
 
-        # 3. Asynchronous Watch verdicts (immediate Feishu card on RED)
-        settled = evaluate_watches(cfg, store)
+        # 3. Asynchronous Watch verdicts (read-only in --dry-run; immediate Feishu card on RED)
+        settled = (
+            evaluate_watches(cfg, store, dry_run=True, runs_override=dry_runs)
+            if args.dry_run
+            else evaluate_watches(cfg, store, dry_run=False)
+        )
         summary["watches_settled"] = settled
-        for item in settled:
-            if item["status"] == "red" and args.deliver:
-                card = build_status_card(
-                    title=f"[Watch 红灯] {item['target']} · {item['proposal_id']}",
-                    color="red",
-                    tag="回归告警",
-                    metrics=[("提案", item["proposal_id"]), ("目标", item["target"]), ("复现次数", str(item["verdict"]["recurrences"]))],
-                    body_md=f"合入后真实实战中目标问题再次复现。\n如需一键回滚，运行：`dev-flywheel revert {item['proposal_id']}`",
-                    ref=item["proposal_id"],
-                )
-                send_personal_card(cfg, card, f"watch-red:{item['proposal_id']}", dry_run=args.dry_run)
+        if not args.dry_run:
+            for item in settled:
+                if item["status"] == "red" and args.deliver:
+                    card = build_status_card(
+                        title=f"[Watch 红灯] {item['target']} · {item['proposal_id']}",
+                        color="red",
+                        tag="回归告警",
+                        metrics=[("提案", item["proposal_id"]), ("目标", item["target"]), ("复现次数", str(item["verdict"]["recurrences"]))],
+                        body_md=f"合入后真实实战中目标问题再次复现。\n如需一键回滚，运行：`dev-flywheel revert {item['proposal_id']}`",
+                        ref=item["proposal_id"],
+                    )
+                    send_personal_card(cfg, card, f"watch-red:{item['proposal_id']}", dry_run=False)
 
-        # 4. Daily isolated evaluation (strictly budget-capped; 0 tokens if no new candidates)
+        # 4. Daily isolated evaluation (strictly budget-capped; 0 tokens if no new candidates or --dry-run)
         if args.mode == "daily":
-            cands = _pick_candidates(store, cfg)
+            cands = _pick_candidates(store, cfg, runs_override=dry_runs)
             summary["candidates"] = len(cands)
             created_prs: List[str] = []
-            if cands and not args.no_eval:
-                evaluator = CodexIsolatedEvaluator(cfg, store)
+            if args.dry_run:
+                used_budget = store.get_daily_eval_count()
+                remaining_budget = max(0, cfg.max_daily_roots - used_budget)
+                planned: List[Dict[str, object]] = []
                 for run in cands:
                     sig = json.loads(run["signals_json"] or "{}")
-                    fp = hashlib.sha256(f"{run['stage']}:{','.join(sig.get('core_skills', []))}:{','.join(sig.get('flags', []))}".encode()).hexdigest()[:16]
+                    fp = _daily_fingerprint(run)
+                    retry_key = _daily_retry_key(run)
+                    block_reason = store.eval_failure_block_reason("daily", retry_key)
                     if store.active_or_cooling_proposal(fp):
-                        if not args.dry_run:
-                            store.mark_run_status(run["source"], run["source_id"], "evaluated", evaluated_cursor=json.loads(run["cursor_json"]).get("max_step", 0))
+                        action = "skip_active_or_cooling_proposal"
+                    elif block_reason:
+                        action = f"skip_{block_reason}"
+                    elif args.no_eval:
+                        action = "skip_no_eval_flag"
+                    elif remaining_budget <= 0:
+                        action = "skip_daily_eval_budget_exhausted"
+                    else:
+                        action = "would_evaluate"
+                        remaining_budget -= 1
+                    planned.append({
+                        "source_id": run["source_id"][:8],
+                        "stage": run["stage"],
+                        "fingerprint": fp,
+                        "flags": sig.get("flags") or [],
+                        "planned_action": action,
+                    })
+                summary["planned_evaluations"] = planned
+                summary["created_prs"] = created_prs
+            elif sync_status in {"blocked_diverged", "error"}:
+                summary["skipped_eval"] = f"sync_{sync_status}"
+                summary["created_prs"] = created_prs
+            elif cands and not args.no_eval:
+                evaluator = CodexIsolatedEvaluator(cfg, store)
+                skipped_reasons: List[str] = []
+                for run in cands:
+                    fp = _daily_fingerprint(run)
+                    retry_key = _daily_retry_key(run)
+                    max_step = json.loads(run["cursor_json"] or "{}").get("max_step", 0)
+                    if store.active_or_cooling_proposal(fp):
+                        store.mark_run_status(run["source"], run["source_id"], "evaluated", evaluated_cursor=max_step)
                         continue
+                    fail_block = store.eval_failure_block_reason("daily", retry_key)
+                    if fail_block:
+                        skipped_reasons.append(f"{retry_key}:{fail_block}")
+                        if fail_block == "eval_retry_exhausted":
+                            store.mark_run_status(run["source"], run["source_id"], "failed_exhausted", evaluated_cursor=max_step)
+                        continue
+                    if store.get_daily_eval_count() >= cfg.max_daily_roots:
+                        skipped_reasons.append("daily_eval_budget_exhausted")
+                        break
+
                     dossier = render_dossier([run], redact=True, title=f"Daily Eval ({run['stage']})")
-                    ev = evaluator.evaluate(dossier)
+                    store.consume_daily_eval_budget("daily", retry_key)
+                    ev = _safe_evaluate(evaluator, dossier)
                     if not ev.ok:
-                        if not args.dry_run:
-                            retry_at = (datetime.now(SGT) + timedelta(hours=6)).isoformat(timespec="seconds")
-                            store.mark_run_status(run["source"], run["source_id"], "retry", retry_at=retry_at)
+                        fail_rec = store.record_eval_failure(
+                            "daily", retry_key, failure_kind=ev.failure_kind, error=ev.raw_error
+                        )
+                        if fail_rec["exhausted"]:
+                            store.mark_run_status(
+                                run["source"], run["source_id"], "failed_exhausted", evaluated_cursor=max_step
+                            )
+                        else:
+                            store.mark_run_status(
+                                run["source"],
+                                run["source_id"],
+                                "retry",
+                                retry_at=fail_rec["cooldown_until"],
+                                snapshot_cursor=max_step,
+                            )
                         continue
+                    store.clear_eval_failure("daily", retry_key)
                     if ev.decision == "propose":
                         pid = store.next_proposal_id()
-                        pr = create_proposal_pr(cfg, pid, ev, dry_run=args.dry_run)
-                        if not args.dry_run:
-                            store.upsert_proposal({
-                                "id": pid, "fingerprint": fp, "run_ids": [run["source_id"]],
-                                "target": ev.target, "root_cause": ev.root_cause, "hypothesis": ev.hypothesis,
-                                "base_sha": pr.base_sha, "patch_hash": pr.patch_hash, "branch": pr.branch,
-                                "pr_number": pr.pr_number, "pr_url": pr.pr_url, "status": pr.status,
-                            })
+                        pr = create_proposal_pr(cfg, pid, ev, dry_run=False)
+                        store.upsert_proposal({
+                            "id": pid, "fingerprint": fp, "run_ids": [run["source_id"]],
+                            "target": ev.target, "root_cause": ev.root_cause, "hypothesis": ev.hypothesis,
+                            "base_sha": pr.base_sha, "patch_hash": pr.patch_hash, "branch": pr.branch,
+                            "pr_number": pr.pr_number, "pr_url": pr.pr_url, "status": pr.status,
+                        })
                         if pr.ok:
                             created_prs.append(pid)
                             if args.deliver:
@@ -214,9 +357,10 @@ def cmd_tick(args: argparse.Namespace) -> int:
                                     summary=ev.summary, hypothesis=ev.hypothesis, counter_risk=ev.counter_risk,
                                     diff_stat=pr.diff_stat, pr_url=pr.pr_url,
                                 )
-                                send_personal_card(cfg, card, f"pr-open:{pid}", dry_run=args.dry_run)
-                    if not args.dry_run:
-                        store.mark_run_status(run["source"], run["source_id"], "evaluated", evaluated_cursor=json.loads(run["cursor_json"]).get("max_step", 0))
+                                send_personal_card(cfg, card, f"pr-open:{pid}", dry_run=False)
+                    store.mark_run_status(run["source"], run["source_id"], "evaluated", evaluated_cursor=max_step)
+                if skipped_reasons:
+                    summary["skipped_eval"] = skipped_reasons
             summary["created_prs"] = created_prs
 
         # 5. Weekly governance digest (idempotent per ISO week; optional Feishu Wiki cloud persistence)
@@ -631,22 +775,31 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
                 metrics = {}
 
         # 1. 0-Token PR sync + immediate transcript scan + immediate Watch progression
-        sync_res = sync_from_origin(cfg, store)
-        scan_stats = scan_incremental(store, cfg, max_age_days=14, dry_run=args.dry_run)
-        settled = evaluate_watches(cfg, store)
-        for item in settled:
-            if item["status"] == "red" and args.deliver:
-                card = build_status_card(
-                    title=f"[Watch 红灯] {item['target']} · {item['proposal_id']}",
-                    color="red",
-                    tag="回归告警",
-                    metrics=[("提案", item["proposal_id"]), ("目标", item["target"]), ("复现次数", str(item["verdict"]["recurrences"]))],
-                    body_md=f"合入后真实实战中目标问题再次复现。\n如需一键回滚，运行：`dev-flywheel revert {item['proposal_id']}`",
-                    ref=item["proposal_id"],
-                )
-                send_personal_card(cfg, card, f"watch-red:{item['proposal_id']}", dry_run=args.dry_run)
+        dry_scanned: List[Dict] = []
+        if args.dry_run:
+            sync_status = "dry_run_skipped"
+            scan_stats = scan_incremental(store, cfg, max_age_days=14, dry_run=True, out_records=dry_scanned)
+            dry_runs = _merge_dry_run_runs(store.list_runs(exclude_ignored=False, limit=None), dry_scanned)
+            settled = evaluate_watches(cfg, store, dry_run=True, runs_override=dry_runs)
+            all_runs = [r for r in dry_runs if r.get("status") != "ignored"]
+        else:
+            sync_res = sync_from_origin(cfg, store)
+            sync_status = sync_res.status
+            scan_stats = scan_incremental(store, cfg, max_age_days=14, dry_run=False)
+            settled = evaluate_watches(cfg, store, dry_run=False)
+            for item in settled:
+                if item["status"] == "red" and args.deliver:
+                    card = build_status_card(
+                        title=f"[Watch 红灯] {item['target']} · {item['proposal_id']}",
+                        color="red",
+                        tag="回归告警",
+                        metrics=[("提案", item["proposal_id"]), ("目标", item["target"]), ("复现次数", str(item["verdict"]["recurrences"]))],
+                        body_md=f"合入后真实实战中目标问题再次复现。\n如需一键回滚，运行：`dev-flywheel revert {item['proposal_id']}`",
+                        ref=item["proposal_id"],
+                    )
+                    send_personal_card(cfg, card, f"watch-red:{item['proposal_id']}", dry_run=False)
+            all_runs = store.list_runs(exclude_ignored=True, limit=None)
 
-        all_runs = store.list_runs(limit=300)
         branches = tuple(b.strip() for b in (args.branch or []) if b and b.strip())
         matched = _match_deliverable_runs(all_runs, deliverable_id, req_id=args.req_id, branches=branches)
         fresh_runs = [r for r in matched if r.get("status") in {"scanned", "retry"}]
@@ -654,9 +807,10 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
         triggered, reasons = should_trigger_post_flow_eval(fresh_runs, metrics)
         out: Dict[str, object] = {
             "ok": True,
+            "dry_run": args.dry_run,
             "deliverable": redact_text(deliverable_id, 80),
             "stage": stage,
-            "sync": sync_res.status,
+            "sync": sync_status,
             "matched_runs": len(matched),
             "fresh_runs": len(fresh_runs),
             "watches_settled": settled,
@@ -666,7 +820,9 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
 
         if not triggered:
             # Clean flow: 0 LLM tokens spent; mark fresh runs evaluated so daily/weekly won't re-chew them
-            if not args.dry_run:
+            if args.dry_run:
+                out["planned_action"] = "no_trigger"
+            else:
                 for r in fresh_runs:
                     step = json.loads(r.get("cursor_json") or "{}").get("max_step", 0)
                     store.mark_run_status(r["source"], r["source_id"], "evaluated", evaluated_cursor=step)
@@ -677,6 +833,15 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
         eval_kv_key = f"post_flow_eval:{dedup_hash}"
         if store.get_kv(eval_kv_key) and not args.force:
             out["skipped_eval"] = "already_evaluated_for_stage_reasons"
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+
+        fail_block = store.eval_failure_block_reason("post_flow", dedup_hash)
+        if fail_block and not args.force:
+            out["skipped_eval"] = fail_block
+            fail_rec = store.get_eval_failure("post_flow", dedup_hash) or {}
+            out["attempts"] = fail_rec.get("attempts", 0)
+            out["cooldown_until"] = fail_rec.get("cooldown_until", "")
             print(json.dumps(out, ensure_ascii=False))
             return 0
 
@@ -696,8 +861,26 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
             print(json.dumps(out, ensure_ascii=False))
             return 0
 
+        # Enforce global daily spend cap unconditionally (even with --force).
+        if store.get_daily_eval_count() >= cfg.max_daily_roots:
+            out["skipped_eval"] = "daily_eval_budget_exhausted"
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+
         if args.no_eval:
             out["skipped_eval"] = "no_eval_flag"
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+
+        if args.dry_run:
+            out["planned_action"] = "would_evaluate_and_maybe_propose"
+            out["fingerprint"] = fp
+            out["dedup_hash"] = dedup_hash
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+
+        if sync_status in {"blocked_diverged", "error"}:
+            out["skipped_eval"] = f"sync_{sync_status}"
             print(json.dumps(out, ensure_ascii=False))
             return 0
 
@@ -705,36 +888,43 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
         chain_md = render_dossier(chain_runs, redact=True, title=f"Post-Flow Chain Dossier ({stage} · {', '.join(reasons)})")
         full_dossier = f"{metrics_md}{chain_md}"
 
+        store.consume_daily_eval_budget("post_flow", dedup_hash)
         evaluator = CodexIsolatedEvaluator(cfg, store)
-        ev = evaluator.evaluate(full_dossier)
+        ev = _safe_evaluate(evaluator, full_dossier)
         out["eval_ok"] = ev.ok
         out["decision"] = ev.decision
         if not ev.ok:
+            fail_rec = store.record_eval_failure(
+                "post_flow", dedup_hash, failure_kind=ev.failure_kind, error=ev.raw_error
+            )
             out["failure_kind"] = ev.failure_kind
+            out["attempts"] = fail_rec["attempts"]
+            out["exhausted"] = fail_rec["exhausted"]
+            out["cooldown_until"] = fail_rec["cooldown_until"]
             print(json.dumps(out, ensure_ascii=False))
             return 1
 
+        store.clear_eval_failure("post_flow", dedup_hash)
         if ev.decision == "propose":
             pid = store.next_proposal_id()
-            pr = create_proposal_pr(cfg, pid, ev, dry_run=args.dry_run)
+            pr = create_proposal_pr(cfg, pid, ev, dry_run=False)
             out["proposal_id"] = pid
             out["pr_ok"] = pr.ok
             out["pr_url"] = pr.pr_url
-            if not args.dry_run:
-                store.upsert_proposal({
-                    "id": pid,
-                    "fingerprint": fp,
-                    "run_ids": [r["source_id"] for r in chain_runs],
-                    "target": ev.target,
-                    "root_cause": ev.root_cause,
-                    "hypothesis": ev.hypothesis,
-                    "base_sha": pr.base_sha,
-                    "patch_hash": pr.patch_hash,
-                    "branch": pr.branch,
-                    "pr_number": pr.pr_number,
-                    "pr_url": pr.pr_url,
-                    "status": pr.status,
-                })
+            store.upsert_proposal({
+                "id": pid,
+                "fingerprint": fp,
+                "run_ids": [r["source_id"] for r in chain_runs],
+                "target": ev.target,
+                "root_cause": ev.root_cause,
+                "hypothesis": ev.hypothesis,
+                "base_sha": pr.base_sha,
+                "patch_hash": pr.patch_hash,
+                "branch": pr.branch,
+                "pr_number": pr.pr_number,
+                "pr_url": pr.pr_url,
+                "status": pr.status,
+            })
             if pr.ok and args.deliver:
                 card = build_pr_card(
                     proposal_id=pid,
@@ -746,13 +936,12 @@ def cmd_post_flow(args: argparse.Namespace) -> int:
                     diff_stat=pr.diff_stat,
                     pr_url=pr.pr_url,
                 )
-                send_personal_card(cfg, card, f"pr-open:{pid}", dry_run=args.dry_run)
+                send_personal_card(cfg, card, f"pr-open:{pid}", dry_run=False)
 
-        if not args.dry_run:
-            store.set_kv(eval_kv_key, now_iso())
-            for r in fresh_runs:
-                step = json.loads(r.get("cursor_json") or "{}").get("max_step", 0)
-                store.mark_run_status(r["source"], r["source_id"], "evaluated", evaluated_cursor=step)
+        store.set_kv(eval_kv_key, now_iso())
+        for r in fresh_runs:
+            step = json.loads(r.get("cursor_json") or "{}").get("max_step", 0)
+            store.mark_run_status(r["source"], r["source_id"], "evaluated", evaluated_cursor=step)
 
         print(json.dumps(out, ensure_ascii=False))
         return 0

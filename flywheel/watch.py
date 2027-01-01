@@ -6,58 +6,109 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from flywheel.config import STATE_DIR, AppConfig, load_manifest
 from flywheel.notify import build_status_card
 from flywheel.scan import check_dirty_repo, query_orch_telemetry
-from flywheel.state import StateStore, now_iso
+from flywheel.state import StateStore, now_iso, parse_iso_utc
 import install as installer
 
 SGT = timezone(timedelta(hours=8))
 
 ROOT_CAUSE_FLAG_MAP = {
     "missing_build_branch_guard": "shared_branch_ci_violation",
+    "missing_shared_branch_guard": "shared_branch_ci_violation",
     "shared_branch_ci_violation": "shared_branch_ci_violation",
     "review_baseline_pollution": "review_baseline_pollution",
     "sandbox_write_conflict": "sandbox_write_conflict",
     "output_bloat": "output_bloat_or_heavy_review",
+    "output_bloat_or_heavy_review": "output_bloat_or_heavy_review",
     "ask_question_leak": "ask_question_leak",
+    "repeated_user_pushback": "repeated_user_pushback",
+    "high_context_pressure": "high_context_pressure",
+    "inflight_mode_b_edit": "inflight_mode_b_edit",
 }
 
 
-def evaluate_watches(cfg: AppConfig, store: StateStore) -> List[Dict[str, Any]]:
+def _is_after(ts_a: str, ts_b: str) -> bool:
+    """Compare two ISO timestamps in UTC; return True iff ts_a > ts_b."""
+    dt_a = parse_iso_utc(ts_a)
+    dt_b = parse_iso_utc(ts_b)
+    if dt_a is not None and dt_b is not None:
+        return dt_a > dt_b
+    return bool(ts_a and ts_b and ts_a > ts_b)
+
+
+def evaluate_watches(
+    cfg: AppConfig,
+    store: StateStore,
+    *,
+    dry_run: bool = False,
+    runs_override: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     """Collect post-deployment combat runs for active watches and emit green/yellow/red/inconclusive verdicts."""
+    active_watches = store.list_watches(status="watching")
+    if not active_watches:
+        return []
+
     settled: List[Dict[str, Any]] = []
     now = now_iso()
-    combat_runs = store.list_runs(limit=300)
+    if runs_override is not None:
+        combat_runs = [
+            r for r in runs_override
+            if r.get("origin", "combat") == "combat" and r.get("status") != "ignored"
+        ]
+    else:
+        combat_runs = store.list_runs(exclude_ignored=True, limit=None)
 
-    for w in store.list_watches(status="watching"):
+    for w in active_watches:
         criteria = json.loads(w["criteria_json"] or "{}")
-        obs: List[Dict[str, Any]] = json.loads(w["observations_json"] or "[]")
-        seen_keys = {o["key"] for o in obs}
+        orig_obs: List[Dict[str, Any]] = json.loads(w["observations_json"] or "[]")
+        obs_by_key: Dict[str, Dict[str, Any]] = {}
+        for item in orig_obs:
+            copied = dict(item)
+            copied["run_ids"] = list(copied.get("run_ids") or [])
+            obs_by_key[copied["key"]] = copied
+
         created_at = w["created_at"]
         target = w["target"]
-        target_flag = ROOT_CAUSE_FLAG_MAP.get(str(criteria.get("root_cause") or ""), "")
+        raw_root_cause = str(criteria.get("root_cause") or "").strip()
+        target_flag = ROOT_CAUSE_FLAG_MAP.get(raw_root_cause, "")
 
+        # Aggregate ALL post-deployment matching runs per workflow so a newer clean run
+        # never masks an earlier regression in the same workflow.
         for r in combat_runs:
-            if (r.get("ended_at") or "") <= created_at:
+            ended_at = str(r.get("ended_at") or "")
+            if not ended_at or not _is_after(ended_at, created_at):
                 continue
             sig = json.loads(r["signals_json"] or "{}")
             if target and target not in (sig.get("core_skills") or []) and target != "AGENTS.md":
                 continue
             sample_key = r.get("workflow_key") or r["source_id"]
-            if sample_key in seen_keys:
-                continue
-            seen_keys.add(sample_key)
             flags = set(sig.get("flags") or [])
-            obs.append({
-                "key": sample_key,
-                "ended_at": r.get("ended_at", ""),
-                "target_recurred": bool(target_flag and target_flag in flags),
-                "bloat_or_pushback": bool(flags & {"output_bloat_or_heavy_review", "high_context_pressure", "repeated_user_pushback"}),
-            })
+            run_recurred = bool(target_flag and target_flag in flags)
+            run_side_effect = bool(flags & {"output_bloat_or_heavy_review", "high_context_pressure", "repeated_user_pushback"})
+            run_id = str(r["source_id"])
 
+            existing = obs_by_key.get(sample_key)
+            if existing is None:
+                obs_by_key[sample_key] = {
+                    "key": sample_key,
+                    "ended_at": ended_at,
+                    "run_ids": [run_id],
+                    "target_recurred": run_recurred,
+                    "bloat_or_pushback": run_side_effect,
+                }
+            else:
+                if run_id not in existing["run_ids"]:
+                    existing["run_ids"].append(run_id)
+                existing["target_recurred"] = bool(existing.get("target_recurred") or run_recurred)
+                existing["bloat_or_pushback"] = bool(existing.get("bloat_or_pushback") or run_side_effect)
+                if _is_after(ended_at, str(existing.get("ended_at") or "")):
+                    existing["ended_at"] = ended_at
+
+        obs = list(obs_by_key.values())
         recurrences = sum(1 for o in obs if o["target_recurred"])
         side_effects = sum(1 for o in obs if o["bloat_or_pushback"])
         new_status = "watching"
@@ -66,20 +117,37 @@ def evaluate_watches(cfg: AppConfig, store: StateStore) -> List[Dict[str, Any]]:
         if recurrences >= 1:
             new_status = "red"
             verdict["reason"] = "target_issue_recurred_after_deploy"
+        elif not target_flag:
+            # Unmapped root_cause can NEVER be verified green.
+            verdict["unmapped_root_cause"] = raw_root_cause
+            if len(obs) >= int(w["required_samples"]):
+                if side_effects > len(obs) // 2:
+                    new_status = "yellow"
+                    verdict["reason"] = "guardrail_side_effects"
+                else:
+                    new_status = "inconclusive"
+                    verdict["reason"] = "unmapped_root_cause_cannot_verify_clean"
+            elif _is_after(now, str(w["deadline"] or "")):
+                new_status = "inconclusive"
+                verdict["reason"] = "unmapped_root_cause_deadline_reached"
         elif len(obs) >= int(w["required_samples"]):
             new_status = "yellow" if side_effects > len(obs) // 2 else "green"
             verdict["reason"] = "guardrail_side_effects" if new_status == "yellow" else "verified_clean"
-        elif now > w["deadline"]:
+        elif _is_after(now, str(w["deadline"] or "")):
             new_status = "inconclusive"
             verdict["reason"] = "deadline_reached_insufficient_samples"
 
-        if new_status != "watching" or len(obs) != len(json.loads(w["observations_json"] or "[]")):
-            w["observations"] = obs
-            w["status"] = new_status
-            w["verdict"] = verdict
-            w["baseline"] = json.loads(w["baseline_json"] or "{}")
-            w["criteria"] = criteria
-            store.upsert_watch(w)
+        obs_changed = json.dumps(obs, sort_keys=True, ensure_ascii=False) != json.dumps(
+            orig_obs, sort_keys=True, ensure_ascii=False
+        )
+        if new_status != "watching" or obs_changed:
+            if not dry_run:
+                w["observations"] = obs
+                w["status"] = new_status
+                w["verdict"] = verdict
+                w["baseline"] = json.loads(w["baseline_json"] or "{}")
+                w["criteria"] = criteria
+                store.upsert_watch(w)
             if new_status != "watching":
                 settled.append({"proposal_id": w["proposal_id"], "target": target, "status": new_status, "verdict": verdict})
     return settled
@@ -129,7 +197,7 @@ def build_weekly_digest(cfg: AppConfig, store: StateStore) -> Tuple[str, Dict[st
     iso_week = f"{now.isocalendar().year}-W{now.isocalendar().week:02d}"
     cutoff = (now - timedelta(days=7)).isoformat(timespec="seconds")
 
-    runs_7d = [r for r in store.list_runs(limit=500) if (r.get("ended_at") or "") >= cutoff]
+    runs_7d = [r for r in store.list_runs(limit=500) if _is_after(str(r.get("ended_at") or ""), cutoff) or str(r.get("ended_at") or "") == cutoff]
     pushbacks_7d = sum(len(json.loads(r["signals_json"] or "{}").get("pushbacks") or []) for r in runs_7d)
     flag_counts: Dict[str, int] = {}
     for r in runs_7d:

@@ -54,17 +54,27 @@ def prepare_isolated_codex_home(cfg: AppConfig) -> Path:
 def parse_eval_json(raw_text: str) -> EvalResult:
     """Extract and validate strict JSON decision payload from evaluator output."""
     text = raw_text.strip()
-    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
-    candidate = m.group(1) if m else text
-    if not candidate.startswith("{"):
-        start = candidate.find("{")
-        end = candidate.rfind("}")
-        if start != -1 and end > start:
-            candidate = candidate[start : end + 1]
+    data: Any
     try:
-        data = json.loads(candidate)
+        # Always try parsing the complete response first so embedded Markdown fences inside JSON strings are never stripped.
+        data = json.loads(text)
     except json.JSONDecodeError as exc:
-        return EvalResult(ok=False, failure_kind="schema_error", raw_error=f"invalid_json:{exc}")
+        # Fall back to outer Markdown code fence (greedy match so nested fences inside JSON strings survive), then {...} slice.
+        m = re.search(r"```(?:json)?\s*([\s\S]*)\s*```", text)
+        candidate = m.group(1).strip() if m else text
+        try:
+            data = json.loads(candidate)
+        except json.JSONDecodeError:
+            start = candidate.find("{")
+            end = candidate.rfind("}")
+            if start == -1 or end <= start:
+                return EvalResult(ok=False, failure_kind="schema_error", raw_error=f"invalid_json:{exc}")
+            try:
+                data = json.loads(candidate[start : end + 1])
+            except json.JSONDecodeError as exc2:
+                return EvalResult(ok=False, failure_kind="schema_error", raw_error=f"invalid_json:{exc2}")
+    if not isinstance(data, dict):
+        return EvalResult(ok=False, failure_kind="schema_error", raw_error=f"non_object_json:{type(data).__name__}")
 
     decision = str(data.get("decision") or "no_action")
     if decision not in {"no_action", "observe", "propose"}:
