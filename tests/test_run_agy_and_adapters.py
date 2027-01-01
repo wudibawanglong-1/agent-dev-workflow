@@ -11,7 +11,9 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUN_AGY = REPO_ROOT / "skills/agents/agy/scripts/run_agy.sh"
+RUN_GPT = REPO_ROOT / "skills/agents/gpt/scripts/run_gpt.sh"
 ADAPTERS_PATH = REPO_ROOT / "tools/review-loop/adapters.py"
+SCHEMAS_DIR = REPO_ROOT / "tools/review-loop/schemas"
 
 
 def _make_executable(path: Path, content: str) -> Path:
@@ -241,16 +243,290 @@ class TestRunAgyHardening(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(child_pid, 0)
 
+    def test_failed_status_or_empty_result_with_rc0_forces_nonzero_and_keeps_logs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-agy-status-") as td:
+            tmp = Path(td)
+            env = self._base_env(tmp, tmp / "m.sqlite")
 
-class TestReviewLoopAdaptersCavemanEnv(unittest.TestCase):
-    def test_empty_gpt_caveman_mode_falls_back_to_off(self) -> None:
+            # Case 1: status=FAILED with partial response and rc=0
+            _make_executable(
+                tmp / "agy",
+                "#!/usr/bin/env bash\n"
+                'printf \'%s\\n\' \'{"event":"init","conversation_id":"conv-fail-1"}\'\n'
+                'printf \'%s\\n\' \'{"event":"result","result":{"conversation_id":"conv-fail-1","status":"FAILED","response":"partial output","error":"tool crash"}}\'\n'
+                "exit 0\n",
+            )
+            out1 = tmp / "out1"
+            out1.mkdir()
+            (out1 / "result.txt").write_text("STALE PASS", encoding="utf-8")
+            saved1 = tmp / "saved1.md"
+            p1 = subprocess.run(
+                [str(RUN_AGY), "--mode", "plan", "--cwd", str(tmp), "--out-dir", str(out1), "--save-result", str(saved1)],
+                input="hi",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertNotEqual(p1.returncode, 0)
+            self.assertFalse(saved1.exists())
+            self.assertEqual((out1 / "result.txt").read_text(encoding="utf-8"), "")
+            self.assertTrue((out1 / "raw.json").exists(), "diagnostic logs must be kept on failure")
+            meta1 = json.loads((out1 / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta1["exit"], 1)
+            self.assertEqual(meta1["failure_kind"], "error")
+
+            # Case 2: empty result:{} with rc=0
+            _make_executable(
+                tmp / "agy",
+                "#!/usr/bin/env bash\n"
+                'printf \'%s\\n\' \'{"event":"init","conversation_id":"conv-empty-1"}\'\n'
+                'printf \'%s\\n\' \'{"event":"result","result":{}}\'\n'
+                "exit 0\n",
+            )
+            out2 = tmp / "out2"
+            saved2 = tmp / "saved2.md"
+            p2 = subprocess.run(
+                [str(RUN_AGY), "--mode", "plan", "--cwd", str(tmp), "--out-dir", str(out2), "--save-result", str(saved2)],
+                input="hi",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p2.returncode, 1)
+            self.assertFalse(saved2.exists())
+            meta2 = json.loads((out2 / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta2["exit"], 1)
+            self.assertEqual(meta2["failure_kind"], "error")
+
+    def test_default_wall_timeout_overridable_and_disableable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-agy-defto-") as td:
+            tmp = Path(td)
+            args_log = tmp / "agy-args.txt"
+            _make_executable(
+                tmp / "agy",
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "$@" > "{args_log}"\n'
+                'printf \'%s\\n\' \'{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"OK"}}\'\n',
+            )
+            env = self._base_env(tmp, tmp / "m.sqlite")
+            env.pop("AGY_DEFAULT_TIMEOUT", None)
+
+            p_def = subprocess.run(
+                [str(RUN_AGY), "--mode", "plan", "--cwd", str(tmp), "--out-dir", str(tmp / "o1")],
+                input="ok",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p_def.returncode, 0, p_def.stderr)
+            rec = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--print-timeout", rec)
+            self.assertEqual(rec[rec.index("--print-timeout") + 1], "3h")
+
+            # Passing --timeout none disables --print-timeout
+            p_none = subprocess.run(
+                [str(RUN_AGY), "--mode", "plan", "--timeout", "none", "--cwd", str(tmp), "--out-dir", str(tmp / "o2")],
+                input="ok",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p_none.returncode, 0, p_none.stderr)
+            rec2 = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("--print-timeout", rec2)
+
+
+class TestRunGptHardening(unittest.TestCase):
+    def _base_env(self, mock_bin: Path, db_path: Path, ledger_path: Path) -> dict[str, str]:
+        env = os.environ.copy()
+        env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+        env["ORCH_METRICS_DB"] = str(db_path)
+        env["GPT_USAGE_LEDGER"] = str(ledger_path)
+        return env
+
+    def test_reused_out_dir_never_publishes_stale_result_txt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-gpt-stale-") as td:
+            tmp = Path(td)
+            # Mock codex exits 0 WITHOUT writing --output-last-message
+            _make_executable(
+                tmp / "codex",
+                "#!/usr/bin/env bash\n"
+                'echo "session id: 11111111-2222-3333-4444-555555555555" >&2\n'
+                "exit 0\n",
+            )
+            out_dir = tmp / "shared-out"
+            out_dir.mkdir()
+            (out_dir / "result.txt").write_text("OLD STALE PASS", encoding="utf-8")
+            saved = tmp / "saved.md"
+
+            proc = subprocess.run(
+                [
+                    str(RUN_GPT),
+                    "--sandbox",
+                    "read-only",
+                    "--cwd",
+                    str(tmp),
+                    "--out-dir",
+                    str(out_dir),
+                    "--save-result",
+                    str(saved),
+                ],
+                input="run task",
+                text=True,
+                capture_output=True,
+                env=self._base_env(tmp, tmp / "m.sqlite", tmp / "ledger.tsv"),
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertFalse(saved.exists(), "stale result.txt must never be saved as PASS")
+            self.assertEqual((out_dir / "result.txt").read_text(encoding="utf-8"), "")
+            meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["exit"], 1)
+            self.assertEqual(meta["failure_kind"], "error")
+            self.assertEqual(meta["result_bytes"], 0)
+            self.assertTrue((out_dir / "stderr.log").exists())
+
+    def test_streaming_parse_extracts_session_tokens_and_publishes_result(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-gpt-ok-") as td:
+            tmp = Path(td)
+            _make_executable(
+                tmp / "codex",
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "out_p = args[args.index('--output-last-message') + 1]\n"
+                "sys.stderr.write('session id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\\n')\n"
+                "for i in range(500):\n"
+                "    sys.stderr.write('noise line ' + ('x' * 200) + '\\n')\n"
+                "sys.stderr.write('tokens used\\n  12,345\\n')\n"
+                "open(out_p, 'w', encoding='utf-8').write('FRESH RESULT\\n')\n",
+            )
+            out_dir = tmp / "out"
+            saved = tmp / "saved.md"
+            proc = subprocess.run(
+                [
+                    str(RUN_GPT),
+                    "--sandbox",
+                    "read-only",
+                    "--cwd",
+                    str(tmp),
+                    "--out-dir",
+                    str(out_dir),
+                    "--save-result",
+                    str(saved),
+                ],
+                input="code review",
+                text=True,
+                capture_output=True,
+                env=self._base_env(tmp, tmp / "m.sqlite", tmp / "ledger.tsv"),
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(saved.read_text(encoding="utf-8").strip(), "FRESH RESULT")
+            meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["session_id"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+            self.assertEqual(meta["tokens_used"], 12345)
+            self.assertEqual(meta["tag"], "review")
+            self.assertFalse((out_dir / "stderr.log").exists())
+
+    def test_wall_timeout_stops_continuous_output_and_kills_grandchild(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-gpt-wall-") as td:
+            tmp = Path(td)
+            pid_file = tmp / "gc.pid"
+            # Mock codex spawns SIGTERM-ignoring grandchild and continuously writes output (bypassing idle timeout)
+            _make_executable(
+                tmp / "codex",
+                "#!/usr/bin/env bash\n"
+                f'python3 -c \'import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open("{pid_file}","w").write(str(os.getpid())); time.sleep(60)\' &\n'
+                "while true; do echo tick >&2; sleep 0.2; done\n",
+            )
+            env = self._base_env(tmp, tmp / "m.sqlite", tmp / "ledger.tsv")
+            env["GPT_DEFAULT_TIMEOUT"] = "1s"
+            proc = subprocess.run(
+                [
+                    str(RUN_GPT),
+                    "--sandbox",
+                    "read-only",
+                    "--idle-timeout",
+                    "30s",
+                    "--cwd",
+                    str(tmp),
+                    "--out-dir",
+                    str(tmp / "out"),
+                ],
+                input="loop",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 124)
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+
+    def test_external_sigterm_cancels_codex_process_group(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-gpt-sig-") as td:
+            tmp = Path(td)
+            pid_file = tmp / "child.pid"
+            _make_executable(
+                tmp / "codex",
+                "#!/usr/bin/env bash\n"
+                f'echo $$ > "{pid_file}"\n'
+                "sleep 60\n",
+            )
+            proc = subprocess.Popen(
+                [
+                    str(RUN_GPT),
+                    "--sandbox",
+                    "read-only",
+                    "--timeout",
+                    "none",
+                    "--idle-timeout",
+                    "none",
+                    "--cwd",
+                    str(tmp),
+                    "--out-dir",
+                    str(tmp / "out"),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=self._base_env(tmp, tmp / "m.sqlite", tmp / "ledger.tsv"),
+            )
+            assert proc.stdin is not None
+            proc.stdin.write("cancel")
+            proc.stdin.close()
+            deadline = time.monotonic() + 5.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists())
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=10)
+            self.assertNotEqual(proc.returncode, 0)
+            time.sleep(0.2)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+
+class TestReviewLoopAdaptersHardening(unittest.TestCase):
+    def _load_adapters(self):
         import importlib.util
 
         spec = importlib.util.spec_from_file_location("review_loop_adapters", ADAPTERS_PATH)
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        return mod
 
+    def test_empty_gpt_caveman_mode_falls_back_to_off(self) -> None:
+        mod = self._load_adapters()
         captured_env: dict[str, str] = {}
 
         def fake_run(*_args, **kwargs):
@@ -262,7 +538,7 @@ class TestReviewLoopAdaptersCavemanEnv(unittest.TestCase):
             schema.write_text("{}", encoding="utf-8")
             with mock.patch.dict(os.environ, {"GPT_CAVEMAN_MODE": "   "}, clear=False):
                 with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/codex"):
-                    with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=fake_run):
                         mod.run_codex_review(
                             repo_dir=Path(td),
                             prompt="review",
@@ -272,6 +548,79 @@ class TestReviewLoopAdaptersCavemanEnv(unittest.TestCase):
                             timeout_sec=10,
                         )
         self.assertEqual(captured_env.get("CAVEMAN_DEFAULT_MODE"), "off")
+
+    def test_nonzero_exit_and_error_envelope_and_bad_schema_rejected(self) -> None:
+        mod = self._load_adapters()
+        review_schema = SCHEMAS_DIR / "review.schema.json"
+
+        with tempfile.TemporaryDirectory(prefix="test-rl-adp-") as td:
+            # 1. Codex rc=1 with valid LGTM JSON -> MUST be ok=False
+            def codex_rc1(*_args, **_kwargs):
+                return subprocess.CompletedProcess(
+                    args=[],
+                    returncode=1,
+                    stdout=json.dumps({"summary": "LGTM", "findings": []}),
+                    stderr="boom",
+                )
+
+            with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/codex"):
+                with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=codex_rc1):
+                    r1 = mod.run_codex_review(Path(td), "p", review_schema)
+            self.assertFalse(r1.ok)
+
+            # 2. AGY rc=0 with outer status=ERROR containing empty findings -> MUST be ok=False
+            def agy_err_env(*_args, **_kwargs):
+                return subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "status": "ERROR",
+                            "error": "quota exceeded",
+                            "response": json.dumps({"summary": "LGTM", "findings": []}),
+                        }
+                    ),
+                    stderr="",
+                )
+
+            with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/agy"):
+                with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=agy_err_env):
+                    r2 = mod.run_agy_structured(Path(td), "p", review_schema, ("summary", "findings"))
+            self.assertFalse(r2.ok)
+
+            # 3. AGY rc=0, status=SUCCESS, but invalid finding schema -> MUST be ok=False
+            def agy_bad_schema(*_args, **_kwargs):
+                return subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "status": "SUCCESS",
+                            "response": json.dumps({"summary": "bad", "findings": [{"id": "F1"}]}),
+                        }
+                    ),
+                    stderr="",
+                )
+
+            with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/agy"):
+                with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=agy_bad_schema):
+                    r3 = mod.run_agy_structured(Path(td), "p", review_schema, ("summary", "findings"))
+            self.assertFalse(r3.ok)
+            self.assertIn("Schema", r3.error or "")
+
+    def test_run_subprocess_in_pgrp_kills_grandchild_on_timeout(self) -> None:
+        mod = self._load_adapters()
+        with tempfile.TemporaryDirectory(prefix="test-rl-pgrp-") as td:
+            pid_file = Path(td) / "gc.pid"
+            cmd = (
+                f'python3 -c \'import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                f'open("{pid_file}","w").write(str(os.getpid())); time.sleep(60)\' & sleep 60'
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                mod.run_subprocess_in_pgrp(cmd, cwd=td, timeout=1.0, shell=True, grace_sec=0.5)
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
 
 
 if __name__ == "__main__":

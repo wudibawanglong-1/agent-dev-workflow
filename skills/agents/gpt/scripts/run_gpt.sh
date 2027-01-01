@@ -20,7 +20,7 @@ resume_id=""
 cwd_dir="$(pwd)"
 out_dir=""
 prompt_file=""
-timeout_val=""
+timeout_val="${GPT_DEFAULT_TIMEOUT:-2h}"
 idle_timeout_val="${GPT_IDLE_TIMEOUT:-15m}"
 skip_hook="auto"
 hook_files=""
@@ -48,7 +48,8 @@ Options:
   --out-dir <dir>           Output artifact directory (default: mktemp in TMPDIR)
   --save-result <path>      Atomically copy result.txt to <path> only on exit=0 and non-empty output
   --prompt-file <path>      File containing delegation prompt
-  --timeout <duration>      Optional wall-clock timeout e.g. 20m, 1800s (default: none)
+  --timeout <duration>      Wall-clock timeout e.g. 20m, 1800s (default: ${GPT_DEFAULT_TIMEOUT:-2h}; pass 0/none to disable)
+  --idle-timeout <duration> Idle watchdog timeout when no output grows (default: ${GPT_IDLE_TIMEOUT:-15m}; pass 0/none to disable)
   --skip-java-hook          Disable Java Quality Hook (required for read-only / non-Java / review-only tasks)
   --enable-java-hook        Force-enable Java Quality Hook
   --hook-files <paths>      Comma/colon-separated Java files or dir prefixes to scope hook checks
@@ -86,6 +87,7 @@ while [[ $# -gt 0 ]]; do
     --save-result) require_arg "$1" "$#"; save_result="$2"; shift 2 ;;
     --prompt-file) require_arg "$1" "$#"; prompt_file="$2"; shift 2 ;;
     --timeout) require_arg "$1" "$#"; timeout_val="$2"; shift 2 ;;
+    --idle-timeout) require_arg "$1" "$#"; idle_timeout_val="$2"; shift 2 ;;
     --skip-java-hook) skip_hook="1"; shift ;;
     --enable-java-hook) skip_hook="0"; shift ;;
     --hook-files) require_arg "$1" "$#"; hook_files="$2"; shift 2 ;;
@@ -107,6 +109,46 @@ if [[ -n "$resume_id" && -n "$worktree_name" ]]; then
   exit 2
 fi
 
+parse_duration() {
+  local flag="$1" raw="$2"
+  if [[ -z "$raw" || "$raw" == "0" || "$raw" == "none" ]]; then
+    echo ""
+    return 0
+  fi
+  python3 - "$flag" "$raw" <<'PY'
+import re, sys
+flag, raw = sys.argv[1], sys.argv[2].strip().lower()
+m = re.fullmatch(r"(\d+(?:\.\d+)?)(s|m|h)?", raw)
+if not m:
+    sys.stderr.write(f"Invalid {flag} duration: {raw}\n")
+    sys.exit(2)
+val = float(m.group(1))
+unit = m.group(2) or "s"
+mult = {"s": 1.0, "m": 60.0, "h": 3600.0}[unit]
+sec = val * mult
+print("" if sec <= 0 else sec)
+PY
+}
+
+# Validate duration flags and input paths BEFORE creating out_dir or git worktrees.
+timeout_sec="$(parse_duration --timeout "$timeout_val")"
+idle_timeout_sec="$(parse_duration --idle-timeout "$idle_timeout_val")"
+
+if [[ -n "$prompt_file" && ! -f "$prompt_file" ]]; then
+  echo "Prompt file not found: $prompt_file" >&2
+  exit 2
+fi
+if [[ -n "$hook_files_file" && ! -f "$hook_files_file" ]]; then
+  echo "Hook files list not found: $hook_files_file" >&2
+  exit 2
+fi
+
+run_cwd="$(abspath "$cwd_dir")"
+if [[ ! -d "$run_cwd" ]]; then
+  echo "Target --cwd directory does not exist: $run_cwd" >&2
+  exit 2
+fi
+
 if [[ -z "$out_dir" ]]; then
   out_dir="$(mktemp -d "${TMPDIR:-/tmp}/gpt-delegate.XXXXXX")"
 else
@@ -118,10 +160,6 @@ if [[ -n "$save_result" ]]; then
 fi
 
 if [[ -n "$prompt_file" ]]; then
-  if [[ ! -f "$prompt_file" ]]; then
-    echo "Prompt file not found: $prompt_file" >&2
-    exit 2
-  fi
   prompt_path="$(abspath "$prompt_file")"
 else
   prompt_path="$out_dir/prompt.txt"
@@ -134,18 +172,15 @@ if [[ ! -s "$prompt_path" ]]; then
 fi
 
 if [[ -n "$hook_files_file" ]]; then
-  if [[ ! -f "$hook_files_file" ]]; then
-    echo "Hook files list not found: $hook_files_file" >&2
-    exit 2
-  fi
   hook_files_file="$(abspath "$hook_files_file")"
 fi
 
-run_cwd="$(abspath "$cwd_dir")"
-if [[ ! -d "$run_cwd" ]]; then
-  echo "Target --cwd directory does not exist: $run_cwd" >&2
-  exit 2
-fi
+# Per-run isolated temp result file so reusing --out-dir can never publish a stale result.txt.
+run_result_tmp="$(mktemp "$out_dir/.result.run.XXXXXX")"
+cleanup_run_tmp() {
+  rm -f "${run_result_tmp:-}" 2>/dev/null || true
+}
+trap cleanup_run_tmp EXIT
 
 worktree_dir=""
 worktree_branch=""
@@ -218,41 +253,16 @@ if [[ -z "$resume_id" ]]; then
 fi
 [[ "$ephemeral" == "1" ]] && cmd+=(--ephemeral)
 [[ "$skip_git_check" == "1" ]] && cmd+=(--skip-git-repo-check)
-cmd+=(--output-last-message "$out_dir/result.txt")
+cmd+=(--output-last-message "$run_result_tmp")
 if [[ -n "$resume_id" ]]; then
   cmd+=("$resume_id" -)
 else
   cmd+=(-)
 fi
 
-parse_duration() {
-  local flag="$1" raw="$2"
-  if [[ -z "$raw" || "$raw" == "0" || "$raw" == "none" ]]; then
-    echo ""
-    return 0
-  fi
-  python3 - "$flag" "$raw" <<'PY'
-import re, sys
-flag, raw = sys.argv[1], sys.argv[2].strip().lower()
-m = re.fullmatch(r"(\d+(?:\.\d+)?)(s|m|h)?", raw)
-if not m:
-    sys.stderr.write(f"Invalid {flag} duration: {raw}\n")
-    sys.exit(2)
-val = float(m.group(1))
-unit = m.group(2) or "s"
-mult = {"s": 1.0, "m": 60.0, "h": 3600.0}[unit]
-sec = val * mult
-print("" if sec <= 0 else sec)
-PY
-}
-
-timeout_sec="$(parse_duration --timeout "$timeout_val")"
-idle_timeout_sec="$(parse_duration GPT_IDLE_TIMEOUT "$idle_timeout_val")"
-
 rc=0
 start_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
-if [[ -n "$timeout_sec" || -n "$idle_timeout_sec" ]]; then
-  python3 - "$run_cwd" "${timeout_sec:-0}" "${idle_timeout_sec:-0}" "$prompt_path" "$out_dir/stdout.log" "$out_dir/stderr.log" "$out_dir/result.txt" env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" <<'PY' || rc=$?
+python3 - "$run_cwd" "${timeout_sec:-0}" "${idle_timeout_sec:-0}" "$prompt_path" "$out_dir/stdout.log" "$out_dir/stderr.log" "$run_result_tmp" env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" <<'PY' &
 import os, signal, subprocess, sys, time
 
 cwd = sys.argv[1]
@@ -260,6 +270,16 @@ wall_limit = float(sys.argv[2])
 idle_limit = float(sys.argv[3])
 stdin_p, stdout_p, stderr_p, result_p = sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
 argv = sys.argv[8:]
+
+cancelled_sig = None
+
+def _on_signal(signum, _frame):
+    global cancelled_sig
+    if cancelled_sig is None:
+        cancelled_sig = signum
+
+signal.signal(signal.SIGTERM, _on_signal)
+signal.signal(signal.SIGINT, _on_signal)
 
 def total_output_bytes():
     total = 0
@@ -270,59 +290,94 @@ def total_output_bytes():
             pass
     return total
 
-def terminate_group(proc):
+def pgrp_alive(pgid):
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+def terminate_group(proc, pgid):
+    try:
+        os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not pgrp_alive(pgid):
+            return
+        time.sleep(0.1)
+    if pgrp_alive(pgid) or proc.poll() is None:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.wait()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
 
 timed_out_msg = ""
-with open(stdin_p, "rb") as fin, open(stdout_p, "wb") as fout, open(stderr_p, "wb") as ferr:
-    proc = subprocess.Popen(argv, cwd=cwd, stdin=fin, stdout=fout, stderr=ferr, start_new_session=True)
-    started = time.monotonic()
-    last_activity = started
-    last_bytes = 0
-    while True:
-        code = proc.poll()
-        if code is not None:
-            sys.exit(code)
-        now = time.monotonic()
-        cur_bytes = total_output_bytes()
-        if cur_bytes != last_bytes:
-            last_bytes = cur_bytes
-            last_activity = now
-        if wall_limit > 0 and (now - started) >= wall_limit:
-            terminate_group(proc)
-            timed_out_msg = f"\nrun_gpt.sh: command timed out after {wall_limit:g}s\n"
-            break
-        if idle_limit > 0 and (now - last_activity) >= idle_limit:
-            terminate_group(proc)
-            timed_out_msg = f"\nrun_gpt.sh: command idle timed out after {idle_limit:g}s (no stdout/stderr/result growth)\n"
-            break
-        time.sleep(min(2.0, idle_limit / 4.0 if idle_limit > 0 else 2.0))
-if timed_out_msg:
-    with open(stderr_p, "ab") as ferr_append:
-        ferr_append.write(timed_out_msg.encode("utf-8"))
-    sys.exit(124)
+exit_code = None
+proc = None
+pgid = None
+try:
+    with open(stdin_p, "rb") as fin, open(stdout_p, "wb") as fout, open(stderr_p, "wb") as ferr:
+        proc = subprocess.Popen(argv, cwd=cwd, stdin=fin, stdout=fout, stderr=ferr, start_new_session=True)
+        pgid = proc.pid
+        started = time.monotonic()
+        last_activity = started
+        last_bytes = 0
+        while True:
+            if cancelled_sig is not None:
+                timed_out_msg = f"\nrun_gpt.sh: interrupted by signal {cancelled_sig}\n"
+                exit_code = 128 + cancelled_sig
+                break
+            code = proc.poll()
+            if code is not None:
+                exit_code = code
+                break
+            now = time.monotonic()
+            cur_bytes = total_output_bytes()
+            if cur_bytes != last_bytes:
+                last_bytes = cur_bytes
+                last_activity = now
+            if wall_limit > 0 and (now - started) >= wall_limit:
+                timed_out_msg = f"\nrun_gpt.sh: command timed out after {wall_limit:g}s\n"
+                exit_code = 124
+                break
+            if idle_limit > 0 and (now - last_activity) >= idle_limit:
+                timed_out_msg = f"\nrun_gpt.sh: command idle timed out after {idle_limit:g}s (no stdout/stderr/result growth)\n"
+                exit_code = 124
+                break
+            time.sleep(min(0.5, idle_limit / 4.0 if idle_limit > 0 else 0.5))
+finally:
+    if proc is not None and pgid is not None:
+        if cancelled_sig is not None or exit_code == 124 or proc.poll() is None or pgrp_alive(pgid):
+            terminate_group(proc, pgid)
+    if timed_out_msg:
+        with open(stderr_p, "ab") as ferr_append:
+            ferr_append.write(timed_out_msg.encode("utf-8"))
+
+sys.exit(exit_code if exit_code is not None else 1)
 PY
-else
-  (
-    cd "$run_cwd" || exit 2
-    env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" \
-      >"$out_dir/stdout.log" 2>"$out_dir/stderr.log" <"$prompt_path"
-  ) || rc=$?
-fi
+watchdog_pid=$!
+trap 'kill -TERM "$watchdog_pid" 2>/dev/null || true' TERM INT
+while true; do
+  rc=0
+  wait "$watchdog_pid" || rc=$?
+  if kill -0 "$watchdog_pid" 2>/dev/null; then
+    continue
+  fi
+  break
+done
+trap - TERM INT
 end_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
 
-python3 - "$out_dir" "$rc" "$model" "$effort" "$effective_sandbox" "$run_cwd" "$worktree_dir" "$worktree_branch" "$worktree_base_sha" "$skip_hook" "$resume_id" "$start_ts" "$end_ts" "$tag" "$prompt_path" <<'PY'
+python3 - "$out_dir" "$rc" "$model" "$effort" "$effective_sandbox" "$run_cwd" "$worktree_dir" "$worktree_branch" "$worktree_base_sha" "$skip_hook" "$resume_id" "$start_ts" "$end_ts" "$tag" "$prompt_path" "$run_result_tmp" <<'PY'
+import collections
 import json
 import os
 import re
@@ -342,8 +397,14 @@ skip_hook = sys.argv[10]
 resume_id = sys.argv[11]
 duration_seconds = round(max(0.0, float(sys.argv[13]) - float(sys.argv[12])), 3)
 tag = re.sub(r"\s+", "-", sys.argv[14].strip())
+prompt_path = Path(sys.argv[15])
+run_result_tmp = Path(sys.argv[16])
+
 if not tag:
-    p_text = Path(sys.argv[15]).read_text(encoding="utf-8", errors="replace") if Path(sys.argv[15]).exists() else ""
+    p_text = ""
+    if prompt_path.exists():
+        with prompt_path.open("r", encoding="utf-8", errors="replace") as pfh:
+            p_text = pfh.read(16384)
     if "integration-test" in p_text:
         tag = "l1"
     elif "env-verify" in p_text:
@@ -358,28 +419,111 @@ if not tag:
 if not wt_dir and (run_cwd.startswith("/tmp/agent-wt/") or run_cwd.startswith("/private/tmp/agent-wt/")):
     wt_dir = run_cwd
 
+def read_tail_text(path: Path, max_bytes: int = 8192) -> str:
+    if not path.exists():
+        return ""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(-max_bytes, os.SEEK_END)
+            return fh.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+# Stream stderr.log line-by-line with O(1) memory to extract session_id, tokens_used, and bounded error tail.
 stderr_path = out_dir / "stderr.log"
-stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
+session_id = ""
+tokens_used = ""
+recent_err_lines: collections.deque[str] = collections.deque(maxlen=32)
+tail_chunks: collections.deque[str] = collections.deque()
+tail_chars = 0
+TAIL_CHAR_BUDGET = 8192
+sid_re = re.compile(r"session id:\s*([a-f0-9-]+)")
+tok_inline_re = re.compile(r"tokens used\s+([0-9,]+)")
+tok_header_re = re.compile(r"tokens used\s*$")
+tok_num_re = re.compile(r"^\s*([0-9,]+)\s*$")
+expect_tok_num = False
 
-m_sid = re.search(r"session id:\s*([a-f0-9-]+)", stderr_text)
-session_id = m_sid.group(1) if m_sid else resume_id
+if stderr_path.exists():
+    with stderr_path.open("r", encoding="utf-8", errors="replace") as efh:
+        for raw_line in efh:
+            line_no_nl = raw_line.rstrip("\r\n")
+            stripped_ln = line_no_nl.strip()
 
-tok_matches = re.findall(r"tokens used\s*\n\s*([0-9,]+)", stderr_text)
-tokens_used = tok_matches[-1].replace(",", "") if tok_matches else ""
+            if not session_id:
+                m_sid = sid_re.search(line_no_nl)
+                if m_sid:
+                    session_id = m_sid.group(1)
+
+            if expect_tok_num:
+                if stripped_ln:
+                    m_num = tok_num_re.match(stripped_ln)
+                    if m_num:
+                        tokens_used = m_num.group(1).replace(",", "")
+                    expect_tok_num = False
+            if tok_header_re.search(line_no_nl):
+                expect_tok_num = True
+            else:
+                m_inline = tok_inline_re.search(line_no_nl)
+                if m_inline:
+                    tokens_used = m_inline.group(1).replace(",", "")
+
+            if stripped_ln and not stripped_ln.startswith("tokens used"):
+                recent_err_lines.append(stripped_ln[:512])
+
+            piece = line_no_nl[:1024] + "\n"
+            tail_chunks.append(piece)
+            tail_chars += len(piece)
+            while tail_chars > TAIL_CHAR_BUDGET and tail_chunks:
+                tail_chars -= len(tail_chunks.popleft())
+
+if not session_id:
+    session_id = resume_id
+
+stderr_tail = "".join(tail_chunks)
+stdout_tail = read_tail_text(out_dir / "stdout.log", max_bytes=8192)
+
+def has_nonempty_text(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        if path.stat().st_size == 0:
+            return False
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            while True:
+                chunk = fh.read(4096)
+                if not chunk:
+                    return False
+                if chunk.strip():
+                    return True
+    except OSError:
+        return False
 
 result_path = out_dir / "result.txt"
-result_bytes = result_path.stat().st_size if result_path.exists() else 0
+missing_result = False
+if rc == 0:
+    if has_nonempty_text(run_result_tmp):
+        os.replace(str(run_result_tmp), str(result_path))
+    else:
+        missing_result = True
+        rc = 1
+        run_result_tmp.unlink(missing_ok=True)
+        result_path.write_text("", encoding="utf-8")
+else:
+    run_result_tmp.unlink(missing_ok=True)
+    result_path.write_text("", encoding="utf-8")
 
-stdout_path = out_dir / "stdout.log"
-stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.exists() else ""
+result_bytes = result_path.stat().st_size if result_path.exists() else 0
 
 error_msg = ""
 if rc != 0:
-    err_lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip() and not ln.strip().startswith("tokens used")]
-    if err_lines:
-        error_msg = err_lines[-1]
-    elif stdout_text.strip():
-        error_msg = stdout_text.strip().splitlines()[-1]
+    if missing_result:
+        error_msg = "run_gpt.sh: missing or empty result output from codex"
+    elif recent_err_lines:
+        error_msg = recent_err_lines[-1]
+    elif stdout_tail.strip():
+        error_msg = stdout_tail.strip().splitlines()[-1][:512]
 
 def classify_failure(exit_code, stderr_str, stdout_str):
     if exit_code == 0:
@@ -393,7 +537,7 @@ def classify_failure(exit_code, stderr_str, stdout_str):
         return "network"
     return "error"
 
-failure_kind = classify_failure(rc, stderr_text, stdout_text)
+failure_kind = classify_failure(rc, stderr_tail, stdout_tail)
 
 meta = {
     "exit": rc,
@@ -442,6 +586,10 @@ kv("result_file", result_path)
 if error_msg:
     kv("error", error_msg[:240])
 PY
+
+if [[ -f "$out_dir/meta.json" ]]; then
+  rc="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("exit", 1)))' "$out_dir/meta.json" 2>/dev/null || echo 1)"
+fi
 
 if [[ -f "$STATS_BIN" && -f "$out_dir/meta.json" ]]; then
   resumed_flag=()

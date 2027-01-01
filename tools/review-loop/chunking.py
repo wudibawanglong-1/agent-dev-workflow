@@ -67,8 +67,15 @@ class DiffChunk:
 
 def is_test_file(path: str) -> bool:
     norm = f"/{path.lstrip('/')}"
+    norm_lower = norm.lower()
+    # Production source trees take precedence over filename/package heuristics
+    # (e.g. src/main/java/.../rpc/test/PayInfoController.java is production code).
+    if "/src/main/" in norm_lower:
+        return False
     name = Path(path).name
-    if any(seg in norm for seg in ("/src/test/", "/tests/", "/test/", "/__tests__/")):
+    if any(seg in norm_lower for seg in ("/src/test/", "/src/testfixtures/", "/src/it/", "/tests/", "/__tests__/")):
+        return True
+    if norm_lower.startswith("/test/"):
         return True
     if name.endswith(("Test.java", "Tests.java", "IT.java", "Test.kt", "_test.py", "_test.go")):
         return True
@@ -139,20 +146,138 @@ def _git_diff_for_paths(
 ) -> tuple[str, str]:
     dedup_paths = list(dict.fromkeys(git_paths))
     stat = subprocess.run(
-        ["git", "diff", "--stat", from_ref, to_ref, "--", *dedup_paths],
+        ["git", "diff", "-M", "--stat", from_ref, to_ref, "--", *dedup_paths],
         cwd=str(repo_dir),
         text=True,
         capture_output=True,
         check=True,
     ).stdout.strip()
     diff_text = subprocess.run(
-        ["git", "diff", from_ref, to_ref, "--", *dedup_paths],
+        ["git", "diff", "-M", from_ref, to_ref, "--", *dedup_paths],
         cwd=str(repo_dir),
         text=True,
         capture_output=True,
         check=True,
     ).stdout
     return stat, diff_text
+
+
+def split_oversized_file_diff(
+    diff_text: str, max_chars: int = MAX_SINGLE_CHUNK_CHARS
+) -> list[str]:
+    """Split an oversized single-file unified diff by hunks (and lines for giant hunks)
+    without dropping any tail content."""
+    if len(diff_text) <= max_chars:
+        return [diff_text]
+
+    lines = diff_text.splitlines(keepends=True)
+    header_lines: list[str] = []
+    hunks: list[list[str]] = []
+    for ln in lines:
+        if ln.startswith("@@ "):
+            hunks.append([ln])
+        elif hunks:
+            hunks[-1].append(ln)
+        else:
+            header_lines.append(ln)
+
+    header = "".join(header_lines)
+    if len(header) > max_chars // 2:
+        header = header[: max_chars // 2]
+        if header and not header.endswith("\n"):
+            header += "\n"
+
+    budget = max(256, max_chars - len(header))
+    parts: list[str] = []
+
+    if not hunks:
+        # No @@ hunks (e.g. giant non-hunk diff): slice lines directly.
+        cur_buf: list[str] = []
+        cur_len = 0
+        for ln in lines:
+            if len(ln) > max_chars:
+                if cur_buf:
+                    parts.append("".join(cur_buf))
+                    cur_buf, cur_len = [], 0
+                for start in range(0, len(ln), max_chars):
+                    parts.append(ln[start : start + max_chars])
+                continue
+            if cur_buf and cur_len + len(ln) > max_chars:
+                parts.append("".join(cur_buf))
+                cur_buf, cur_len = [], 0
+            cur_buf.append(ln)
+            cur_len += len(ln)
+        if cur_buf:
+            parts.append("".join(cur_buf))
+        return parts or [diff_text]
+
+    cur_hunks: list[str] = []
+    cur_len = 0
+
+    def _flush_cur() -> None:
+        nonlocal cur_hunks, cur_len
+        if cur_hunks:
+            parts.append(header + "".join(cur_hunks))
+            cur_hunks = []
+            cur_len = 0
+
+    for hunk_lines in hunks:
+        hunk_text = "".join(hunk_lines)
+        if len(hunk_text) <= budget:
+            if cur_hunks and cur_len + len(hunk_text) > budget:
+                _flush_cur()
+            cur_hunks.append(hunk_text)
+            cur_len += len(hunk_text)
+            continue
+
+        # Single hunk exceeds budget -> split by lines, repeating hunk header on each slice.
+        _flush_cur()
+        hunk_hdr = hunk_lines[0]
+        body_lines = hunk_lines[1:]
+        sub_idx = 0
+        sub_buf: list[str] = []
+        sub_len = 0
+
+        def _cont_hdr(idx: int) -> str:
+            if idx == 0:
+                return hunk_hdr
+            base = hunk_hdr.rstrip("\r\n")
+            return f"{base} [continued part {idx + 1}]\n"
+
+        active_hdr = _cont_hdr(0)
+        line_budget = max(128, budget - len(active_hdr))
+
+        for bl in body_lines:
+            if len(bl) > line_budget:
+                if sub_buf:
+                    parts.append(header + active_hdr + "".join(sub_buf))
+                    sub_idx += 1
+                    active_hdr = _cont_hdr(sub_idx)
+                    line_budget = max(128, budget - len(active_hdr))
+                    sub_buf, sub_len = [], 0
+                for start in range(0, len(bl), line_budget):
+                    seg = bl[start : start + line_budget]
+                    parts.append(header + active_hdr + seg)
+                    sub_idx += 1
+                    active_hdr = _cont_hdr(sub_idx)
+                    line_budget = max(128, budget - len(active_hdr))
+                continue
+            if sub_buf and sub_len + len(bl) > line_budget:
+                parts.append(header + active_hdr + "".join(sub_buf))
+                sub_idx += 1
+                active_hdr = _cont_hdr(sub_idx)
+                line_budget = max(128, budget - len(active_hdr))
+                sub_buf, sub_len = [], 0
+            sub_buf.append(bl)
+            sub_len += len(bl)
+
+        if sub_buf:
+            parts.append(header + active_hdr + "".join(sub_buf))
+        elif sub_idx == 0:
+            parts.append(header + active_hdr)
+
+    _flush_cur()
+    return parts or [diff_text]
 
 
 def _chunk_label(files: list[FileChange]) -> str:
@@ -176,36 +301,71 @@ def _chunk_label(files: list[FileChange]) -> str:
     return f"[test] {label}" if all_test else label
 
 
-def _make_chunk(
+def _make_chunks_for_files(
     repo_dir: Path,
     from_ref: str,
     to_ref: str,
     files: list[FileChange],
     precomputed_stat: str | None = None,
     precomputed_diff: str | None = None,
-) -> DiffChunk:
+    max_single_chunk_chars: int = MAX_SINGLE_CHUNK_CHARS,
+) -> list[DiffChunk]:
     git_paths = [p for f in files for p in f.git_paths]
     if precomputed_stat is not None and precomputed_diff is not None:
         stat, diff_text = precomputed_stat, precomputed_diff
     else:
         stat, diff_text = _git_diff_for_paths(repo_dir, from_ref, to_ref, git_paths)
 
-    truncated = False
-    if len(diff_text) > MAX_SINGLE_CHUNK_CHARS:
-        diff_text = diff_text[:MAX_SINGLE_CHUNK_CHARS] + "\n... [SINGLE-FILE DIFF TRUNCATED] ..."
-        truncated = True
+    if len(diff_text) <= max_single_chunk_chars:
+        return [
+            DiffChunk(
+                index=0,
+                total=0,
+                label=_chunk_label(files),
+                files=[f.path for f in files],
+                added=sum(f.added for f in files),
+                deleted=sum(f.deleted for f in files),
+                stat=stat,
+                diff_text=diff_text,
+                truncated=False,
+            )
+        ]
 
-    return DiffChunk(
-        index=0,
-        total=0,
-        label=_chunk_label(files),
-        files=[f.path for f in files],
-        added=sum(f.added for f in files),
-        deleted=sum(f.deleted for f in files),
-        stat=stat,
-        diff_text=diff_text,
-        truncated=truncated,
-    )
+    # Oversized diff: split by file first if multi-file, then hunk/line-split each oversized file.
+    if len(files) > 1:
+        out: list[DiffChunk] = []
+        for fc in files:
+            out.extend(
+                _make_chunks_for_files(
+                    repo_dir,
+                    from_ref,
+                    to_ref,
+                    [fc],
+                    max_single_chunk_chars=max_single_chunk_chars,
+                )
+            )
+        return out
+
+    parts = split_oversized_file_diff(diff_text, max_chars=max_single_chunk_chars)
+    base_label = _chunk_label(files)
+    total_parts = len(parts)
+    result: list[DiffChunk] = []
+    for part_idx, part_diff in enumerate(parts, 1):
+        label = f"{base_label} [part {part_idx}/{total_parts}]" if total_parts > 1 else base_label
+        result.append(
+            DiffChunk(
+                index=0,
+                total=0,
+                label=label,
+                files=[f.path for f in files],
+                added=sum(f.added for f in files) if part_idx == 1 else 0,
+                deleted=sum(f.deleted for f in files) if part_idx == 1 else 0,
+                stat=stat,
+                diff_text=part_diff,
+                truncated=False,
+            )
+        )
+    return result
 
 
 def build_diff_chunks(
@@ -217,11 +377,12 @@ def build_diff_chunks(
     max_files: int = 15,
     extra_excludes: tuple[str, ...] = (),
     include_tests: bool = False,
+    max_single_chunk_chars: int = MAX_SINGLE_CHUNK_CHARS,
 ) -> tuple[list[DiffChunk], list[str], list[str]]:
     """Build 1 or more module-grouped diff chunks.
     Returns (chunks, skipped_noise_files, skipped_test_files)."""
     raw = subprocess.run(
-        ["git", "diff", "--numstat", "-z", from_ref, to_ref],
+        ["git", "diff", "-M", "--numstat", "-z", from_ref, to_ref],
         cwd=str(repo_dir),
         text=True,
         capture_output=True,
@@ -251,20 +412,24 @@ def build_diff_chunks(
     if total_lines <= max_lines and len(kept) <= max_files:
         git_paths = [p for f in kept for p in f.git_paths]
         stat, diff_text = _git_diff_for_paths(repo_dir, from_ref, to_ref, git_paths)
-        if len(diff_text) <= max_chars:
-            chunk = _make_chunk(
-                repo_dir, from_ref, to_ref, kept, precomputed_stat=stat, precomputed_diff=diff_text
+        if len(diff_text) <= min(max_chars, max_single_chunk_chars):
+            chunks = _make_chunks_for_files(
+                repo_dir,
+                from_ref,
+                to_ref,
+                kept,
+                precomputed_stat=stat,
+                precomputed_diff=diff_text,
+                max_single_chunk_chars=max_single_chunk_chars,
             )
-            chunk.index = 1
-            chunk.total = 1
-            return [chunk], skipped_noise, skipped_tests
+            for idx, ch in enumerate(chunks, 1):
+                ch.index = idx
+                ch.total = len(chunks)
+            return chunks, skipped_noise, skipped_tests
 
     # Sharded path: sort by (is_test, directory, path) so related files stay together
     kept.sort(key=lambda f: (f.is_test, str(Path(f.path).parent), f.path))
 
-    # Measure each file's diff char size via directory-batched or per-file estimates
-    # Estimate char size accurately by fetching diff per file only when needed,
-    # or pack by directory groups first and split oversized groups.
     dir_groups: list[list[FileChange]] = []
     for fc in kept:
         key = (fc.is_test, str(Path(fc.path).parent))
@@ -276,6 +441,7 @@ def build_diff_chunks(
         dir_groups.append([fc])
 
     # Break any single directory group that exceeds limits into individual file units
+    # without retaining full diff strings in memory during planning.
     units: list[tuple[list[FileChange], int, int]] = []
     for grp in dir_groups:
         grp_lines = sum(f.total_lines for f in grp)
@@ -283,13 +449,17 @@ def build_diff_chunks(
             _, grp_diff = _git_diff_for_paths(
                 repo_dir, from_ref, to_ref, [p for f in grp for p in f.git_paths]
             )
-            if len(grp_diff) <= max_chars or len(grp) == 1:
-                units.append((grp, grp_lines, len(grp_diff)))
+            grp_len = len(grp_diff)
+            del grp_diff
+            if grp_len <= max_chars or len(grp) == 1:
+                units.append((grp, grp_lines, grp_len))
                 continue
         # Directory group is too big -> split to file level
         for fc in grp:
             _, f_diff = _git_diff_for_paths(repo_dir, from_ref, to_ref, list(fc.git_paths))
-            units.append(([fc], fc.total_lines, len(f_diff)))
+            f_len = len(f_diff)
+            del f_diff
+            units.append(([fc], fc.total_lines, f_len))
 
     # Greedily pack adjacent units (without mixing test and prod chunks)
     packed_file_lists: list[list[FileChange]] = []
@@ -324,7 +494,17 @@ def build_diff_chunks(
     if cur_files:
         packed_file_lists.append(cur_files)
 
-    chunks = [_make_chunk(repo_dir, from_ref, to_ref, fl) for fl in packed_file_lists]
+    chunks: list[DiffChunk] = []
+    for fl in packed_file_lists:
+        chunks.extend(
+            _make_chunks_for_files(
+                repo_dir,
+                from_ref,
+                to_ref,
+                fl,
+                max_single_chunk_chars=max_single_chunk_chars,
+            )
+        )
     total = len(chunks)
     for idx, ch in enumerate(chunks, 1):
         ch.index = idx

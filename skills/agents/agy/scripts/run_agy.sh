@@ -20,7 +20,7 @@ conversation_id=""
 cwd_dir="$(pwd)"
 out_dir=""
 prompt_file=""
-timeout_val=""
+timeout_val="${AGY_DEFAULT_TIMEOUT:-3h}"
 idle_timeout_val="${AGY_IDLE_TIMEOUT:-45m}"
 skip_hook="auto"
 hook_files=""
@@ -43,7 +43,7 @@ Options:
   --out-dir <dir>           Output artifact directory (default: mktemp in TMPDIR)
   --save-result <path>      Atomically copy result.txt to <path> only on exit=0 and non-empty output
   --prompt-file <path>      File containing delegation prompt
-  --timeout <duration>      Optional --print-timeout wall-clock limit (default: none; e.g. 20m)
+  --timeout <duration>      Wall-clock --print-timeout limit (default: ${AGY_DEFAULT_TIMEOUT:-3h}; pass 0/none to disable)
   --idle-timeout <duration> Idle watchdog limit when no stream-json/stderr activity occurs (default: ${AGY_IDLE_TIMEOUT:-45m}; pass 0/none to disable)
   --skip-java-hook          Disable Java Quality Hook for this run (default on in plan mode)
   --enable-java-hook        Force-enable Java Quality Hook for this run
@@ -287,8 +287,7 @@ cmd+=(--print "$effective_prompt")
 
 rc=0
 start_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
-if [[ -n "$timeout_sec" || -n "$idle_timeout_sec" ]]; then
-  python3 - "$run_cwd" "${timeout_sec:-0}" "${idle_timeout_sec:-0}" "$out_dir/raw.json" "$out_dir/stderr.log" env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" <<'PY' &
+python3 - "$run_cwd" "${timeout_sec:-0}" "${idle_timeout_sec:-0}" "$out_dir/raw.json" "$out_dir/stderr.log" env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" <<'PY' &
 import os, signal, subprocess, sys, time
 
 cwd = sys.argv[1]
@@ -391,30 +390,24 @@ finally:
 
 sys.exit(exit_code if exit_code is not None else 1)
 PY
-  watchdog_pid=$!
-  trap 'kill -TERM "$watchdog_pid" 2>/dev/null || true' TERM INT
-  while true; do
-    rc=0
-    wait "$watchdog_pid" || rc=$?
-    if kill -0 "$watchdog_pid" 2>/dev/null; then
-      continue
-    fi
-    break
-  done
-  trap - TERM INT
-else
-  (
-    cd "$run_cwd" || exit 2
-    env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" \
-      >"$out_dir/raw.json" 2>"$out_dir/stderr.log"
-  ) || rc=$?
-fi
+watchdog_pid=$!
+trap 'kill -TERM "$watchdog_pid" 2>/dev/null || true' TERM INT
+while true; do
+  rc=0
+  wait "$watchdog_pid" || rc=$?
+  if kill -0 "$watchdog_pid" 2>/dev/null; then
+    continue
+  fi
+  break
+done
+trap - TERM INT
 end_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
 
 python3 - "$out_dir" "$rc" "$model" "$mode" "$run_cwd" "$worktree_dir" "$worktree_branch" "$worktree_base_sha" "$skip_hook" "$start_ts" "$end_ts" "$conversation_id" <<'PY'
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
@@ -432,53 +425,77 @@ input_conv_id = sys.argv[12]
 if not wt_dir and (run_cwd.startswith("/tmp/agent-wt/") or run_cwd.startswith("/private/tmp/agent-wt/")):
     wt_dir = run_cwd
 
+def read_tail_text(path: Path, max_bytes: int = 16384) -> str:
+    if not path.exists():
+        return ""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(-max_bytes, os.SEEK_END)
+            return fh.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
 raw_path = out_dir / "raw.json"
-raw_text = raw_path.read_text(encoding="utf-8", errors="replace") if raw_path.exists() else ""
-stderr_path = out_dir / "stderr.log"
-stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
+stderr_tail = read_tail_text(out_dir / "stderr.log", max_bytes=16384)
 
 data = None
 init_conv_id = ""
 last_step_summary = ""
 saw_stream_event = False
-stripped = raw_text.strip()
-if stripped:
-    # Parse stream-json NDJSON strictly: only event=="result" (with dict payload) is a terminal result.
-    for line in stripped.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        ev = obj.get("event")
-        if ev == "init":
-            saw_stream_event = True
-            if obj.get("conversation_id"):
-                init_conv_id = obj.get("conversation_id")
-        elif ev == "step_update":
-            saw_stream_event = True
-            su = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else {}
-            if not init_conv_id and su.get("conversation_id"):
-                init_conv_id = su.get("conversation_id")
-            s_idx = su.get("step_index")
-            s_type = su.get("step_type") or ""
-            s_tool = su.get("tool_name") or ""
-            s_state = su.get("state") or ""
-            label = f"{s_type}:{s_tool}" if s_tool else s_type
-            last_step_summary = f"step {s_idx} ({label} {s_state})".strip()
-        elif ev == "result":
-            saw_stream_event = True
-            if isinstance(obj.get("result"), dict):
-                data = obj["result"]
-        elif ev is None and not saw_stream_event and ("response" in obj or ("status" in obj and "conversation_id" in obj)):
-            # Backward-compatible fallback for legacy non-event single JSON envelopes only.
-            data = obj
 
-missing_terminal_result = not isinstance(data, dict)
+if raw_path.exists():
+    # Stream-parse NDJSON line-by-line to keep peak memory O(single event) even on multi-MB logs.
+    with raw_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ev = obj.get("event")
+            if ev == "init":
+                saw_stream_event = True
+                if obj.get("conversation_id"):
+                    init_conv_id = obj.get("conversation_id")
+            elif ev == "step_update":
+                saw_stream_event = True
+                su = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else {}
+                if not init_conv_id and su.get("conversation_id"):
+                    init_conv_id = su.get("conversation_id")
+                s_idx = su.get("step_index")
+                s_type = su.get("step_type") or ""
+                s_tool = su.get("tool_name") or ""
+                s_state = su.get("state") or ""
+                label = f"{s_type}:{s_tool}" if s_tool else s_type
+                last_step_summary = f"step {s_idx} ({label} {s_state})".strip()
+            elif ev == "result":
+                saw_stream_event = True
+                if isinstance(obj.get("result"), dict):
+                    data = obj["result"]
+            elif ev is None and not saw_stream_event and ("response" in obj or ("status" in obj and "conversation_id" in obj)):
+                # Backward-compatible fallback for legacy single-line non-event JSON envelopes only.
+                data = obj
+
+    # Bounded fallback for pretty-printed legacy multi-line single JSON envelope (<= 2 MiB).
+    if not saw_stream_event and data is None:
+        try:
+            if 0 < raw_path.stat().st_size <= 2 * 1024 * 1024:
+                obj = json.loads(raw_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(obj, dict) and obj.get("event") is None and (
+                    "response" in obj or ("status" in obj and "conversation_id" in obj)
+                ):
+                    data = obj
+        except (OSError, json.JSONDecodeError):
+            pass
+
+OK_STATUSES = {"OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "DONE"}
+missing_terminal_result = not isinstance(data, dict) or len(data) == 0
 if missing_terminal_result:
     if rc == 0:
         rc = 1
@@ -492,13 +509,25 @@ if missing_terminal_result:
     usage = {}
 else:
     conv_id = data.get("conversation_id") or init_conv_id or input_conv_id
-    status = data.get("status") or ("OK" if rc == 0 else "ERROR")
-    response = data.get("response") or ""
-    error_msg = data.get("error") or ""
+    raw_status = str(data.get("status") or "").strip()
+    raw_status_upper = raw_status.upper()
+    response = data.get("response") if isinstance(data.get("response"), str) else ""
+    error_msg = str(data.get("error") or "").strip()
     cumulative_duration = data.get("duration_seconds", "")
     num_turns = data.get("num_turns", "")
     finished_reason = data.get("finished_reason") or ""
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+
+    bad_status = bool(raw_status_upper) and raw_status_upper not in OK_STATUSES
+    empty_response = not response.strip()
+    if rc == 0 and (bad_status or error_msg or empty_response):
+        rc = 124 if raw_status_upper == "TIMEOUT" else 1
+        if not error_msg:
+            if bad_status:
+                error_msg = f"run_agy.sh: terminal result reported status={raw_status}"
+            elif empty_response:
+                error_msg = "run_agy.sh: terminal result has empty response"
+    status = raw_status or ("OK" if rc == 0 else "ERROR")
 
 duration = wall_duration
 total_tokens = usage.get("total_tokens")
@@ -506,7 +535,7 @@ if total_tokens is None and (usage.get("input_tokens") is not None or usage.get(
     total_tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
 
 if not error_msg and rc != 0:
-    err_lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
+    err_lines = [ln.strip() for ln in stderr_tail.splitlines() if ln.strip()]
     error_msg = err_lines[-1] if err_lines else ""
     if not error_msg and missing_terminal_result:
         error_msg = "run_agy.sh: missing terminal result event in stream-json output"
@@ -514,7 +543,7 @@ if not error_msg and rc != 0:
         error_msg = f"{error_msg} [last_step: {last_step_summary}]".strip()
 
 def classify_failure(exit_code, st, err_text, stderr_str, fin_reason):
-    if exit_code == 0 and str(st).upper() not in ("ERROR", "FAILED", "TIMEOUT"):
+    if exit_code == 0 and str(st).upper() in OK_STATUSES:
         return "ok"
     hay = f"{err_text}\n{stderr_str}\n{fin_reason}".lower()
     if exit_code == 124 or any(k in hay for k in ("deadline exceeded", "timed out", "timeout", "print-timeout")):
@@ -525,10 +554,21 @@ def classify_failure(exit_code, st, err_text, stderr_str, fin_reason):
         return "network"
     return "error"
 
-failure_kind = classify_failure(rc, status, error_msg, stderr_text, finished_reason)
+failure_kind = classify_failure(rc, status, error_msg, stderr_tail, finished_reason)
 
 result_path = out_dir / "result.txt"
-result_path.write_text(response, encoding="utf-8")
+# Only publish response text to result.txt on clean success; on failure wipe stale result.txt
+# while preserving raw.json + stderr.log for diagnostics.
+publish_text = response if rc == 0 else ""
+tmp_fd, tmp_res = tempfile.mkstemp(dir=str(out_dir), prefix=".result.agy.", suffix=".tmp")
+try:
+    with os.fdopen(tmp_fd, "w", encoding="utf-8") as tf:
+        tf.write(publish_text)
+    os.replace(tmp_res, str(result_path))
+except Exception:
+    if os.path.exists(tmp_res):
+        os.unlink(tmp_res)
+    raise
 result_bytes = result_path.stat().st_size
 
 meta = {

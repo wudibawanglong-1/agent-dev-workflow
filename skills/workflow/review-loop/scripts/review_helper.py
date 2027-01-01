@@ -195,6 +195,54 @@ BLAST_RADIUS_INFRA_KEYWORDS = (
 
 MODULE_CONTAINER_ROOTS = ("apps", "modules", "services", "packages", "libraries")
 
+NON_SKIPPABLE_RENAME_DIR_SEGMENTS = (
+    "/resources/",
+    "/meta-inf/",
+    "/web-inf/",
+    "/config/",
+    "/configs/",
+    "/migrations/",
+    "/db/migration/",
+    "/scripts/",
+    "/manifests/",
+    "/helm/",
+    "/k8s/",
+    "/deploy/",
+    "/.github/",
+    "/spi/",
+)
+
+NON_SKIPPABLE_RENAME_EXTENSIONS = (
+    ".properties",
+    ".yml",
+    ".yaml",
+    ".xml",
+    ".json",
+    ".toml",
+    ".sql",
+    ".lua",
+    ".proto",
+    ".avsc",
+    ".graphql",
+    ".thrift",
+    ".factories",
+    ".imports",
+    ".sh",
+    ".conf",
+    ".ini",
+    ".cfg",
+    ".gradle",
+    ".kts",
+)
+
+NON_SKIPPABLE_RENAME_FILENAMES = (
+    "spring.factories",
+    "autoconfiguration.imports",
+    "dockerfile",
+    "makefile",
+    *BLAST_RADIUS_BUILD_FILES,
+)
+
 
 @dataclass(frozen=True)
 class FileChange:
@@ -261,14 +309,58 @@ def snapshot_worktree_tree(repo_dir: Path, git_dir: Path) -> str:
 
 def is_test_file(path: str) -> bool:
     norm = f"/{path.lstrip('/')}"
+    norm_lower = norm.lower()
+    # Production source trees take precedence over filename/package heuristics
+    # (e.g. src/main/java/.../rpc/test/PayInfoController.java is production code).
+    if "/src/main/" in norm_lower:
+        return False
     name = Path(path).name
-    if any(seg in norm for seg in ("/src/test/", "/tests/", "/__tests__/")):
+    if any(seg in norm_lower for seg in ("/src/test/", "/src/testfixtures/", "/src/it/", "/tests/", "/__tests__/")):
+        return True
+    if norm_lower.startswith("/test/"):
         return True
     if name.endswith(("Test.java", "Tests.java", "IT.java", "Test.kt", "_test.py", "_test.go")):
         return True
     if name.startswith("test_") and name.endswith(".py"):
         return True
     return ".test." in name or ".spec." in name
+
+
+def _rename_module_scope(path: str) -> str:
+    bucket = module_bucket(path)
+    if bucket:
+        return bucket
+    norm = path.lstrip("/")
+    if "/src/" in norm:
+        return norm.split("/src/", 1)[0]
+    parts = Path(norm).parts
+    return parts[0] if len(parts) > 1 else ""
+
+
+def _is_resource_or_assembly_path(path: str) -> bool:
+    norm_lower = f"/{path.lstrip('/').lower()}"
+    name_lower = Path(path).name.lower()
+    ext_lower = Path(path).suffix.lower()
+    if any(seg in norm_lower for seg in NON_SKIPPABLE_RENAME_DIR_SEGMENTS):
+        return True
+    if ext_lower in NON_SKIPPABLE_RENAME_EXTENSIONS:
+        return True
+    if name_lower in NON_SKIPPABLE_RENAME_FILENAMES or name_lower.endswith(".imports"):
+        return True
+    return False
+
+
+def is_skippable_pure_rename(old_path: str, new_path: str) -> bool:
+    """Only allow 0-token skipping for intra-module pure code renames.
+    Cross-module moves, production resources/assembly/config files, and test<->prod moves
+    must always remain in review scope."""
+    if _rename_module_scope(old_path) != _rename_module_scope(new_path):
+        return False
+    if is_test_file(old_path) != is_test_file(new_path):
+        return False
+    if _is_resource_or_assembly_path(old_path) or _is_resource_or_assembly_path(new_path):
+        return False
+    return True
 
 
 def classify_tier(path: str) -> str:
@@ -395,7 +487,13 @@ def parse_numstat_z(raw: str) -> list[FileChange]:
         is_binary = add_s == "-" or del_s == "-"
         added = int(add_s) if add_s.isdigit() else 0
         deleted = int(del_s) if del_s.isdigit() else 0
-        is_pure_rename = is_rename and not is_binary and added == 0 and deleted == 0
+        is_pure_rename = (
+            is_rename
+            and not is_binary
+            and added == 0
+            and deleted == 0
+            and is_skippable_pure_rename(git_paths[0], git_paths[-1])
+        )
         changes.append(
             FileChange(
                 path=path,
@@ -437,7 +535,123 @@ def chunk_label(files: list[FileChange], tier: str) -> str:
     return label
 
 
-def build_chunks(
+def split_oversized_file_diff(
+    diff_text: str, max_chars: int = MAX_SINGLE_CHUNK_CHARS
+) -> list[str]:
+    """Split an oversized single-file unified diff by hunks (and lines for giant hunks)
+    so every line of the change is covered without dropping tail content."""
+    if len(diff_text) <= max_chars:
+        return [diff_text]
+
+    lines = diff_text.splitlines(keepends=True)
+    header_lines: list[str] = []
+    hunks: list[list[str]] = []
+    for ln in lines:
+        if ln.startswith("@@ "):
+            hunks.append([ln])
+        elif hunks:
+            hunks[-1].append(ln)
+        else:
+            header_lines.append(ln)
+
+    header = "".join(header_lines)
+    if len(header) > max_chars // 2:
+        header = header[: max_chars // 2]
+        if header and not header.endswith("\n"):
+            header += "\n"
+
+    budget = max(256, max_chars - len(header))
+    parts: list[str] = []
+
+    if not hunks:
+        cur_buf: list[str] = []
+        cur_len = 0
+        for ln in lines:
+            if len(ln) > max_chars:
+                if cur_buf:
+                    parts.append("".join(cur_buf))
+                    cur_buf, cur_len = [], 0
+                for start in range(0, len(ln), max_chars):
+                    parts.append(ln[start : start + max_chars])
+                continue
+            if cur_buf and cur_len + len(ln) > max_chars:
+                parts.append("".join(cur_buf))
+                cur_buf, cur_len = [], 0
+            cur_buf.append(ln)
+            cur_len += len(ln)
+        if cur_buf:
+            parts.append("".join(cur_buf))
+        return parts or [diff_text]
+
+    cur_hunks: list[str] = []
+    cur_len = 0
+
+    def _flush_cur() -> None:
+        nonlocal cur_hunks, cur_len
+        if cur_hunks:
+            parts.append(header + "".join(cur_hunks))
+            cur_hunks = []
+            cur_len = 0
+
+    for hunk_lines in hunks:
+        hunk_text = "".join(hunk_lines)
+        if len(hunk_text) <= budget:
+            if cur_hunks and cur_len + len(hunk_text) > budget:
+                _flush_cur()
+            cur_hunks.append(hunk_text)
+            cur_len += len(hunk_text)
+            continue
+
+        _flush_cur()
+        hunk_hdr = hunk_lines[0]
+        body_lines = hunk_lines[1:]
+        sub_idx = 0
+        sub_buf: list[str] = []
+        sub_len = 0
+
+        def _cont_hdr(idx: int) -> str:
+            if idx == 0:
+                return hunk_hdr
+            base = hunk_hdr.rstrip("\r\n")
+            return f"{base} [continued part {idx + 1}]\n"
+
+        active_hdr = _cont_hdr(0)
+        line_budget = max(128, budget - len(active_hdr))
+
+        for bl in body_lines:
+            if len(bl) > line_budget:
+                if sub_buf:
+                    parts.append(header + active_hdr + "".join(sub_buf))
+                    sub_idx += 1
+                    active_hdr = _cont_hdr(sub_idx)
+                    line_budget = max(128, budget - len(active_hdr))
+                    sub_buf, sub_len = [], 0
+                for start in range(0, len(bl), line_budget):
+                    seg = bl[start : start + line_budget]
+                    parts.append(header + active_hdr + seg)
+                    sub_idx += 1
+                    active_hdr = _cont_hdr(sub_idx)
+                    line_budget = max(128, budget - len(active_hdr))
+                continue
+            if sub_buf and sub_len + len(bl) > line_budget:
+                parts.append(header + active_hdr + "".join(sub_buf))
+                sub_idx += 1
+                active_hdr = _cont_hdr(sub_idx)
+                line_budget = max(128, budget - len(active_hdr))
+                sub_buf, sub_len = [], 0
+            sub_buf.append(bl)
+            sub_len += len(bl)
+
+        if sub_buf:
+            parts.append(header + active_hdr + "".join(sub_buf))
+        elif sub_idx == 0:
+            parts.append(header + active_hdr)
+
+    _flush_cur()
+    return parts or [diff_text]
+
+
+def _plan_chunk_file_lists(
     repo_dir: Path,
     from_ref: str,
     to_ref: str,
@@ -445,14 +659,18 @@ def build_chunks(
     max_lines: int,
     max_chars: int,
     max_files: int,
-) -> list[tuple[list[FileChange], str, bool]]:
+    max_single_chunk_chars: int = MAX_SINGLE_CHUNK_CHARS,
+) -> list[list[FileChange]]:
+    """Plan file groupings using only diff char lengths without retaining diff text in memory."""
     if not kept:
         return []
     total_lines = sum(f.total_lines for f in kept)
     if total_lines <= max_lines and len(kept) <= max_files:
         full_diff = git_diff_for_paths(repo_dir, from_ref, to_ref, [p for f in kept for p in f.git_paths])
-        if len(full_diff) <= max_chars:
-            return [(kept, full_diff, False)]
+        full_len = len(full_diff)
+        del full_diff
+        if full_len <= min(max_chars, max_single_chunk_chars):
+            return [kept]
 
     ordered = sorted(kept, key=lambda f: (f.is_test, str(Path(f.path).parent), f.path))
     dir_groups: list[list[FileChange]] = []
@@ -463,28 +681,30 @@ def build_chunks(
         else:
             dir_groups.append([fc])
 
-    units: list[tuple[list[FileChange], int, str]] = []
+    units: list[tuple[list[FileChange], int, int]] = []
     for grp in dir_groups:
         grp_lines = sum(f.total_lines for f in grp)
         if len(grp) <= max_files and grp_lines <= max_lines:
             grp_diff = git_diff_for_paths(repo_dir, from_ref, to_ref, [p for f in grp for p in f.git_paths])
-            if len(grp_diff) <= max_chars or len(grp) == 1:
-                units.append((grp, grp_lines, grp_diff))
+            grp_len = len(grp_diff)
+            del grp_diff
+            if grp_len <= max_chars or len(grp) == 1:
+                units.append((grp, grp_lines, grp_len))
                 continue
         for fc in grp:
             f_diff = git_diff_for_paths(repo_dir, from_ref, to_ref, list(fc.git_paths))
-            units.append(([fc], fc.total_lines, f_diff))
+            f_len = len(f_diff)
+            del f_diff
+            units.append(([fc], fc.total_lines, f_len))
 
-    packed: list[tuple[list[FileChange], list[str]]] = []
+    packed: list[list[FileChange]] = []
     cur_files: list[FileChange] = []
-    cur_diffs: list[str] = []
     cur_lines = 0
     cur_chars = 0
     cur_is_test: bool | None = None
 
-    for u_files, u_lines, u_diff in units:
+    for u_files, u_lines, u_chars in units:
         u_is_test = u_files[0].is_test
-        u_chars = len(u_diff)
         exceed = cur_files and (
             cur_is_test != u_is_test
             or len(cur_files) + len(u_files) > max_files
@@ -492,38 +712,98 @@ def build_chunks(
             or cur_chars + u_chars > max_chars
         )
         if exceed:
-            packed.append((cur_files, cur_diffs))
-            cur_files, cur_diffs, cur_lines, cur_chars, cur_is_test = [], [], 0, 0, None
+            packed.append(cur_files)
+            cur_files, cur_lines, cur_chars, cur_is_test = [], 0, 0, None
         cur_files.extend(u_files)
-        cur_diffs.append(u_diff)
         cur_lines += u_lines
         cur_chars += u_chars
         cur_is_test = u_is_test
     if cur_files:
-        packed.append((cur_files, cur_diffs))
-
-    result: list[tuple[list[FileChange], str, bool]] = []
-    for files, diffs in packed:
-        diff_text = "".join(diffs)
-        truncated = False
-        if len(diff_text) > MAX_SINGLE_CHUNK_CHARS:
-            diff_text = diff_text[:MAX_SINGLE_CHUNK_CHARS] + "\n... [DIFF TRUNCATED — READ FILE DIRECTLY] ...\n"
-            truncated = True
-        result.append((files, diff_text, truncated))
-    return result
+        packed.append(cur_files)
+    return packed
 
 
-def normalize_path(raw: str) -> str:
+def _iter_chunk_payloads(
+    repo_dir: Path,
+    from_ref: str,
+    to_ref: str,
+    kept: list[FileChange],
+    max_lines: int,
+    max_chars: int,
+    max_files: int,
+    max_single_chunk_chars: int = MAX_SINGLE_CHUNK_CHARS,
+):
+    """Yield (files, diff_text, truncated, part_suffix) lazily one chunk at a time."""
+    packed = _plan_chunk_file_lists(
+        repo_dir,
+        from_ref,
+        to_ref,
+        kept,
+        max_lines,
+        max_chars,
+        max_files,
+        max_single_chunk_chars=max_single_chunk_chars,
+    )
+    for files in packed:
+        diff_text = git_diff_for_paths(repo_dir, from_ref, to_ref, [p for f in files for p in f.git_paths])
+        if len(diff_text) <= max_single_chunk_chars:
+            yield files, diff_text, False, ""
+            continue
+        if len(files) > 1:
+            del diff_text
+            for fc in files:
+                f_diff = git_diff_for_paths(repo_dir, from_ref, to_ref, list(fc.git_paths))
+                parts = split_oversized_file_diff(f_diff, max_chars=max_single_chunk_chars)
+                del f_diff
+                for p_idx, part_diff in enumerate(parts, 1):
+                    suffix = f" [part {p_idx}/{len(parts)}]" if len(parts) > 1 else ""
+                    yield [fc], part_diff, False, suffix
+        else:
+            parts = split_oversized_file_diff(diff_text, max_chars=max_single_chunk_chars)
+            del diff_text
+            for p_idx, part_diff in enumerate(parts, 1):
+                suffix = f" [part {p_idx}/{len(parts)}]" if len(parts) > 1 else ""
+                yield files, part_diff, False, suffix
+
+
+def build_chunks(
+    repo_dir: Path,
+    from_ref: str,
+    to_ref: str,
+    kept: list[FileChange],
+    max_lines: int,
+    max_chars: int,
+    max_files: int,
+    max_single_chunk_chars: int = MAX_SINGLE_CHUNK_CHARS,
+) -> list[tuple[list[FileChange], str, bool]]:
+    return [
+        (files, diff_text, truncated)
+        for files, diff_text, truncated, _ in _iter_chunk_payloads(
+            repo_dir,
+            from_ref,
+            to_ref,
+            kept,
+            max_lines,
+            max_chars,
+            max_files,
+            max_single_chunk_chars=max_single_chunk_chars,
+        )
+    ]
+
+
+def normalize_path(raw: str, repo_dir: Path | None = None) -> str:
     p = raw.strip().split("#", 1)[0]
     if ":" in p and not p.startswith("/"):
         p = p.split(":", 1)[0]
+    p = p.lstrip("./")
     if p.startswith(("a/", "b/")):
-        p = p[2:]
-    return p.lstrip("./")
+        if repo_dir is None or not (repo_dir / p).exists():
+            p = p[2:]
+    return p
 
 
 def get_dirty_files(repo_dir: Path) -> tuple[list[str], list[str]]:
-    """Return (tracked_dirty_files, untracked_files)."""
+    """Return (tracked_dirty_files, untracked_files), preserving BOTH rename endpoints."""
     out = run_git(repo_dir, ["status", "--porcelain", "-z"]).stdout
     tracked: list[str] = []
     untracked: list[str] = []
@@ -541,11 +821,40 @@ def get_dirty_files(repo_dir: Path) -> tuple[list[str], list[str]]:
             i += 1
         elif code[0] in ("R", "C") or code[1] in ("R", "C"):
             tracked.append(path)
+            if i + 1 < len(tokens) and tokens[i + 1]:
+                tracked.append(tokens[i + 1])
             i += 2
         else:
             tracked.append(path)
             i += 1
     return sorted(set(tracked)), sorted(set(untracked))
+
+
+def get_tree_diff_paths(repo_dir: Path, from_tree: str, to_tree: str) -> set[str]:
+    """Return all paths (including both rename endpoints, deletions, additions, untracked)
+    that differ between two Git trees."""
+    out = run_git(repo_dir, ["diff", "-M", "--name-status", "-z", from_tree, to_tree]).stdout
+    paths: set[str] = set()
+    tokens = out.split("\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        status = tokens[i]
+        if not status:
+            i += 1
+            continue
+        if status[0] in ("R", "C"):
+            if i + 2 < n:
+                if tokens[i + 1]:
+                    paths.add(tokens[i + 1])
+                if tokens[i + 2]:
+                    paths.add(tokens[i + 2])
+            i += 3
+        else:
+            if i + 1 < n and tokens[i + 1]:
+                paths.add(tokens[i + 1])
+            i += 2
+    return paths
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -592,8 +901,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         else:
             kept.append(fc)
 
-    reviewed_set = {fc.path for fc in kept}
-    dirty_overlap = sorted(reviewed_set.intersection(tracked_dirty)) if args.committed_only else []
+    reviewed_set = {p for fc in kept for p in (fc.path, *fc.git_paths)}
+    if args.committed_only:
+        worktree_delta_paths = get_tree_diff_paths(repo_dir, target_tree, initial_tree)
+        all_dirty_paths = set(tracked_dirty) | set(untracked_dirty) | worktree_delta_paths
+        dirty_overlap = sorted(reviewed_set.intersection(all_dirty_paths))
+    else:
+        dirty_overlap = []
 
     out_dir = (
         Path(args.out_dir).expanduser().resolve()
@@ -618,66 +932,93 @@ def cmd_init(args: argparse.Namespace) -> int:
         core_max_chars = min(args.max_chars, 32_000) if total_lines > LARGE_DIFF_LINES_THRESHOLD else args.max_chars
         core_max_files = min(args.max_files, 10) if total_lines > LARGE_DIFF_LINES_THRESHOLD else args.max_files
 
-        core_raw = build_chunks(
-            repo_dir, diff_base, target_tree, core_files, core_max_lines, core_max_chars, core_max_files
-        )
-        boiler_raw = build_chunks(
-            repo_dir, diff_base, target_tree, boiler_files, args.max_lines, args.max_chars, args.max_files
-        )
-
         seq = 0
-        for idx, (files, diff_text, truncated) in enumerate(core_raw, 1):
+        core_written: list[dict[str, object]] = []
+        for idx, (files, diff_text, truncated, part_suffix) in enumerate(
+            _iter_chunk_payloads(
+                repo_dir, diff_base, target_tree, core_files, core_max_lines, core_max_chars, core_max_files
+            ),
+            1,
+        ):
             seq += 1
-            diff_file = out_dir / (f"r1-tier1-chunk-{idx}.diff" if len(core_raw) > 1 or boiler_raw else "r1-scope.diff")
+            diff_file = out_dir / f"r1-tier1-chunk-{idx}.diff"
             diff_file.write_text(diff_text, encoding="utf-8")
+            del diff_text
             entry: dict[str, object] = {
                 "index": seq,
                 "tier": "core",
-                "label": chunk_label(files, "core"),
+                "label": chunk_label(files, "core") + part_suffix,
                 "files": [f.path for f in files],
-                "added": sum(f.added for f in files),
-                "deleted": sum(f.deleted for f in files),
+                "added": sum(f.added for f in files) if (not part_suffix or "[part 1/" in part_suffix) else 0,
+                "deleted": sum(f.deleted for f in files) if (not part_suffix or "[part 1/" in part_suffix) else 0,
                 "diff_file": str(diff_file),
                 "truncated": truncated,
             }
-            tier1_chunks_data.append(entry)
-            all_chunks_data.append(entry)
+            core_written.append(entry)
 
-        for idx, (files, diff_text, truncated) in enumerate(boiler_raw, 1):
+        boiler_written: list[dict[str, object]] = []
+        for idx, (files, diff_text, truncated, part_suffix) in enumerate(
+            _iter_chunk_payloads(
+                repo_dir, diff_base, target_tree, boiler_files, args.max_lines, args.max_chars, args.max_files
+            ),
+            1,
+        ):
             seq += 1
             diff_file = out_dir / f"r1-tier2-chunk-{idx}.diff"
             diff_file.write_text(diff_text, encoding="utf-8")
+            del diff_text
             entry = {
                 "index": seq,
                 "tier": "boilerplate",
-                "label": chunk_label(files, "boilerplate"),
+                "label": chunk_label(files, "boilerplate") + part_suffix,
                 "files": [f.path for f in files],
-                "added": sum(f.added for f in files),
-                "deleted": sum(f.deleted for f in files),
+                "added": sum(f.added for f in files) if (not part_suffix or "[part 1/" in part_suffix) else 0,
+                "deleted": sum(f.deleted for f in files) if (not part_suffix or "[part 1/" in part_suffix) else 0,
                 "diff_file": str(diff_file),
                 "truncated": truncated,
             }
-            tier2_chunks_data.append(entry)
-            all_chunks_data.append(entry)
+            boiler_written.append(entry)
+
+        # Preserve single-file naming convention r1-scope.diff when there is exactly 1 core chunk and no boiler chunks.
+        if len(core_written) == 1 and not boiler_written:
+            old_path = Path(str(core_written[0]["diff_file"]))
+            scope_path = out_dir / "r1-scope.diff"
+            old_path.replace(scope_path)
+            core_written[0]["diff_file"] = str(scope_path)
+
+        tier1_chunks_data.extend(core_written)
+        tier2_chunks_data.extend(boiler_written)
+        all_chunks_data.extend(core_written)
+        all_chunks_data.extend(boiler_written)
     else:
-        raw_chunks = build_chunks(
-            repo_dir, diff_base, target_tree, kept, args.max_lines, args.max_chars, args.max_files
-        )
-        for idx, (files, diff_text, truncated) in enumerate(raw_chunks, 1):
-            diff_file = out_dir / (f"r1-chunk-{idx}.diff" if len(raw_chunks) > 1 else "r1-scope.diff")
+        written: list[dict[str, object]] = []
+        for idx, (files, diff_text, truncated, part_suffix) in enumerate(
+            _iter_chunk_payloads(
+                repo_dir, diff_base, target_tree, kept, args.max_lines, args.max_chars, args.max_files
+            ),
+            1,
+        ):
+            diff_file = out_dir / f"r1-chunk-{idx}.diff"
             diff_file.write_text(diff_text, encoding="utf-8")
+            del diff_text
             entry = {
                 "index": idx,
                 "tier": "core",
-                "label": chunk_label(files, "core"),
+                "label": chunk_label(files, "core") + part_suffix,
                 "files": [f.path for f in files],
-                "added": sum(f.added for f in files),
-                "deleted": sum(f.deleted for f in files),
+                "added": sum(f.added for f in files) if (not part_suffix or "[part 1/" in part_suffix) else 0,
+                "deleted": sum(f.deleted for f in files) if (not part_suffix or "[part 1/" in part_suffix) else 0,
                 "diff_file": str(diff_file),
                 "truncated": truncated,
             }
-            tier1_chunks_data.append(entry)
-            all_chunks_data.append(entry)
+            written.append(entry)
+        if len(written) == 1:
+            old_path = Path(str(written[0]["diff_file"]))
+            scope_path = out_dir / "r1-scope.diff"
+            old_path.replace(scope_path)
+            written[0]["diff_file"] = str(scope_path)
+        tier1_chunks_data.extend(written)
+        all_chunks_data.extend(written)
 
     needs_blast_radius, blast_radius_triggers = detect_blast_radius(kept, args.blast_radius)
 
@@ -782,7 +1123,7 @@ def cmd_delta(args: argparse.Namespace) -> int:
         else:
             kept.append(fc)
 
-    all_changed_paths = sorted({fc.path for fc in all_changes})
+    all_changed_paths = sorted({p for fc in all_changes for p in (fc.path, *fc.git_paths)})
     diff_text = (
         git_diff_for_paths(repo_dir, args.pre, post_tree, [p for f in kept for p in f.git_paths])
         if kept
@@ -798,7 +1139,7 @@ def cmd_delta(args: argparse.Namespace) -> int:
     expected: list[str] = []
     if args.expected_files:
         for item in args.expected_files.split(","):
-            norm = normalize_path(item)
+            norm = normalize_path(item, repo_dir=repo_dir)
             if norm:
                 expected.append(norm)
     changed_set = set(all_changed_paths)

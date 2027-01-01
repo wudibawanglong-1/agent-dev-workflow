@@ -70,20 +70,107 @@ def snapshot_worktree_tree(repo_dir: Path, git_dir: Path) -> str:
             os.unlink(tmp_idx)
 
 
-def compute_diff(repo_dir: Path, from_ref: str, to_ref: str) -> tuple[str, str, int, int]:
-    """Return (diff_stat, diff_text, added_lines, deleted_lines)."""
-    stat = run_git(repo_dir, ["diff", "--stat", from_ref, to_ref]).stdout.strip()
-    diff_text = run_git(repo_dir, ["diff", from_ref, to_ref]).stdout
-    numstat = run_git(repo_dir, ["diff", "--numstat", from_ref, to_ref]).stdout.strip()
-
+def compute_diff_summary(
+    repo_dir: Path, from_ref: str, to_ref: str
+) -> tuple[set[str], int, int]:
+    """Return (all_changed_paths_incl_rename_endpoints, added_lines, deleted_lines)
+    without loading full diff contents into memory."""
+    numstat = run_git(repo_dir, ["diff", "-M", "--numstat", "-z", from_ref, to_ref]).stdout
     added = 0
     deleted = 0
-    for line in numstat.splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            added += int(parts[0])
-            deleted += int(parts[1])
-    return stat, diff_text, added, deleted
+    paths: set[str] = set()
+    tokens = numstat.split("\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        parts = tok.split("\t", 2)
+        if len(parts) < 3:
+            i += 1
+            continue
+        add_s, del_s, path_s = parts
+        if path_s == "":
+            if i + 2 >= n:
+                break
+            if tokens[i + 1]:
+                paths.add(tokens[i + 1])
+            if tokens[i + 2]:
+                paths.add(tokens[i + 2])
+            i += 3
+        else:
+            paths.add(path_s)
+            i += 1
+        if add_s.isdigit():
+            added += int(add_s)
+        if del_s.isdigit():
+            deleted += int(del_s)
+
+    # Also capture pure mode/empty-file changes via --name-status -z
+    name_status = run_git(repo_dir, ["diff", "-M", "--name-status", "-z", from_ref, to_ref]).stdout
+    ns_tokens = name_status.split("\0")
+    j = 0
+    m = len(ns_tokens)
+    while j < m:
+        st = ns_tokens[j]
+        if not st:
+            j += 1
+            continue
+        if st[0] in ("R", "C"):
+            if j + 2 < m:
+                if ns_tokens[j + 1]:
+                    paths.add(ns_tokens[j + 1])
+                if ns_tokens[j + 2]:
+                    paths.add(ns_tokens[j + 2])
+            j += 3
+        else:
+            if j + 1 < m and ns_tokens[j + 1]:
+                paths.add(ns_tokens[j + 1])
+            j += 2
+
+    return paths, added, deleted
+
+
+def get_committed_only_dirty_overlap(
+    repo_dir: Path,
+    head_tree: str,
+    initial_tree: str,
+    reviewed_paths: set[str],
+) -> list[str]:
+    """Detect any working-tree divergence from HEAD (staged/unstaged edits, deletions,
+    both endpoints of renames, and untracked files) overlapping with reviewed_paths."""
+    dirty_paths: set[str] = set()
+
+    # 1. Compare HEAD^{tree} against worktree snapshot (covers edits, deletes, renames, untracked)
+    delta_paths, _, _ = compute_diff_summary(repo_dir, head_tree, initial_tree)
+    dirty_paths.update(delta_paths)
+
+    # 2. Also inspect git status --porcelain -z (covers staged renames & index-only changes)
+    st_out = run_git(repo_dir, ["status", "--porcelain", "-z"]).stdout
+    tokens = st_out.split("\0")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        if not entry:
+            i += 1
+            continue
+        code = entry[:2]
+        path = entry[3:]
+        if code == "??":
+            dirty_paths.add(path)
+            i += 1
+        elif code[0] in ("R", "C") or code[1] in ("R", "C"):
+            dirty_paths.add(path)
+            if i + 1 < len(tokens) and tokens[i + 1]:
+                dirty_paths.add(tokens[i + 1])
+            i += 2
+        else:
+            dirty_paths.add(path)
+            i += 1
+
+    return sorted(reviewed_paths.intersection(dirty_paths))
 
 
 def render_template(template_path: Path, replacements: dict[str, str]) -> str:
@@ -129,15 +216,18 @@ def _trim_check_output(output: str, max_chars: int = 12_000) -> str:
     return f"=== 关键报错摘要 ===\n{extracted}\n\n=== 命令末尾输出 ===\n{tail}"
 
 
-def run_check_command(repo_dir: Path, check_cmd: str, timeout_sec: int = 300) -> tuple[bool, str]:
+def run_check_command(
+    repo_dir: Path, check_cmd: str, timeout_sec: int = 300, adapters_mod: Any = None
+) -> tuple[bool, str]:
     log(f"执行校验命令: {check_cmd}")
+    if adapters_mod is None:
+        sys.path.insert(0, str(TOOL_DIR))
+        import adapters as adapters_mod  # noqa: E402
     try:
-        proc = subprocess.run(
+        proc = adapters_mod.run_subprocess_in_pgrp(
             check_cmd,
             shell=True,
-            cwd=str(repo_dir),
-            text=True,
-            capture_output=True,
+            cwd=repo_dir,
             timeout=timeout_sec,
         )
         output = (proc.stdout + "\n" + proc.stderr).strip()
@@ -218,6 +308,31 @@ def build_report(
             )
             lines.append(f"   - 评估说明：{item['reason']}")
     lines.append("")
+
+    pending_fix = ledger.get("pending_fix", [])
+    if pending_fix:
+        lines.append(f"## 📝 待修复项（Dry-run 未执行，{len(pending_fix)} 项）")
+        for item in pending_fix:
+            src = "+".join(item.get("sources", []))
+            lines.append(
+                f"- **[Round {item['round']}][{item['verdict']}][{item['severity']}]** "
+                f"`{item['file']}:{item['line']}` ({src}) — {item['title']}"
+            )
+            lines.append(f"  - 建议处理：{item['fix_instruction']}")
+        lines.append("")
+
+    unclosed = ledger.get("unclosed_fixes", [])
+    if unclosed:
+        lines.append(f"## 🚧 未闭合修复项（{len(unclosed)} 项）")
+        for item in unclosed:
+            src = "+".join(item.get("sources", []))
+            lines.append(
+                f"- **[Round {item['round']}][{item.get('verdict', 'FIX')}][{item.get('severity', '?')}]** "
+                f"`{item.get('file', '?')}:{item.get('line', 0)}` ({src}) — {item.get('title', '')}"
+            )
+            if item.get("unclosed_reason"):
+                lines.append(f"  - 未闭合原因：{item['unclosed_reason']}")
+        lines.append("")
 
     return "\n".join(lines)
 
@@ -381,6 +496,7 @@ def main() -> int:
         return 2
 
     # Resolve base ref (default: origin/master -> fallback origin/main -> HEAD)
+    base_fell_back_to_head = False
     if args.base is not None:
         base_ref = args.base
         if run_git(repo_dir, ["rev-parse", "--verify", base_ref], check=False).returncode != 0:
@@ -392,13 +508,24 @@ def main() -> int:
             if run_git(repo_dir, ["rev-parse", "--verify", candidate], check=False).returncode == 0:
                 base_ref = candidate
                 break
+        if base_ref == "HEAD":
+            base_fell_back_to_head = True
         if base_ref != "origin/master":
             log(f"未找到默认基准 origin/master，自动回退到 {base_ref}")
 
+    head_sha = run_git(repo_dir, ["rev-parse", "HEAD"]).stdout.strip()
     # Use merge-base with HEAD so unrelated commits pushed to origin/master aren't mixed into the diff
     mb_proc = run_git(repo_dir, ["merge-base", base_ref, "HEAD"], check=False)
     diff_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else base_ref
+    diff_base_sha = run_git(repo_dir, ["rev-parse", "--verify", f"{diff_base}^{{commit}}"], check=False).stdout.strip()
     base_label = f"{base_ref} (merge-base {diff_base[:8]})" if diff_base != base_ref else base_ref
+
+    if args.committed_only and (base_fell_back_to_head or (diff_base_sha and diff_base_sha == head_sha)):
+        print(
+            f"错误: BLOCKED — --committed-only 模式下基准 {base_label} 与 HEAD ({head_sha[:8]}) 重合（退化为空范围，可能分支已合入基准或缺少显式 --base），拒绝误报通过。",
+            file=sys.stderr,
+        )
+        return 2
 
     initial_worktree = snapshot_worktree_tree(repo_dir, git_dir)
     if args.committed_only:
@@ -407,10 +534,38 @@ def main() -> int:
     else:
         round1_target_tree = initial_worktree
 
-    stat, diff_text, added, deleted = compute_diff(repo_dir, diff_base, round1_target_tree)
-    if not diff_text.strip():
-        log(f"相对 {base_label} 没有任何代码变更，无需评审。")
-        return 0
+    # Use lightweight numstat/name-status summary only (never capture full unfiltered diff in RAM).
+    raw_numstat = run_git(repo_dir, ["diff", "-M", "--numstat", "-z", diff_base, round1_target_tree]).stdout
+    all_init_changes = chunking.parse_numstat_z(raw_numstat)
+    changed_paths, added, deleted = compute_diff_summary(repo_dir, diff_base, round1_target_tree)
+    if not changed_paths:
+        print(
+            f"错误: BLOCKED — 相对 {base_label} 没有任何代码变更（空审查范围），拒绝误报通过；请检查 --base 或工作区状态。",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.committed_only:
+        extra_excludes = tuple(args.exclude)
+        reviewable_paths = {
+            p
+            for fc in all_init_changes
+            if not chunking.should_exclude(fc.path, fc.is_binary, extra_excludes)
+            and (args.include_tests or not fc.is_test)
+            for p in (fc.path, *fc.git_paths)
+        }
+        # Fallback to changed_paths if empty-file/mode changes exist outside numstat
+        check_paths = reviewable_paths or changed_paths
+        dirty_overlap = get_committed_only_dirty_overlap(
+            repo_dir, round1_target_tree, initial_worktree, check_paths
+        )
+        if dirty_overlap:
+            print(
+                "错误: BLOCKED — --committed-only 模式下工作区存在与待审提交重叠的未提交/未跟踪/重命名改动，"
+                "请先提交或 stash 后再评审:\n  - " + "\n  - ".join(dirty_overlap[:30]),
+                file=sys.stderr,
+            )
+            return 2
 
     run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     if args.keep_logs:
@@ -495,6 +650,8 @@ def _execute_loop(
         "fixed": [],
         "wont_fix": [],
         "ask_human": [],
+        "pending_fix": [],
+        "unclosed_fixes": [],
         "rounds": [],
     }
     warnings: list[str] = []
@@ -502,8 +659,10 @@ def _execute_loop(
     current_tree = round1_target_tree
     prev_round_tree = diff_base
     rounds_run = 0
-    stop_reason = "达到最大轮次上限"
+    stop_reason = "FUSE: 达到最大轮次上限"
     exit_code = 0
+    needs_verification = False
+    converged = False
 
     review_schema = SCHEMAS_DIR / "review.schema.json"
     triage_schema = SCHEMAS_DIR / "triage.schema.json"
@@ -522,11 +681,31 @@ def _execute_loop(
             include_tests=args.include_tests,
         )
         if not chunks:
-            if skipped_tests and not args.include_tests:
-                stop_reason = f"Round {round_num} 仅含 {len(skipped_tests)} 个测试文件改动（默认已跳过，如需评审请加 --include-tests），提前收敛"
+            if needs_verification:
+                stop_reason = (
+                    f"FUSE: Round {round_num} 上轮修复增量全部被过滤（未产生可复审生产 diff），"
+                    "无法确认修复已复验"
+                )
+                log(stop_reason)
+                exit_code = 1
+            elif ledger["ask_human"] or ledger["unclosed_fixes"]:
+                stop_reason = f"FUSE: Round {round_num} 存在未闭合事项，无法收敛"
+                log(stop_reason)
+                exit_code = 1
+            elif skipped_tests and not args.include_tests:
+                stop_reason = (
+                    f"Round {round_num} 仅含 {len(skipped_tests)} 个测试文件改动"
+                    "（默认已跳过，无生产代码增量；如需评审请加 --include-tests），提前收敛"
+                )
+                log(stop_reason)
+                converged = True
             else:
-                stop_reason = f"Round {round_num} 无可评审代码改动，提前收敛"
-            log(stop_reason)
+                stop_reason = (
+                    f"BLOCKED: Round {round_num} 过滤后无可评审改动"
+                    f"（skipped_noise={len(skipped_noise)}, skipped_tests={len(skipped_tests)}），请核对过滤规则或 --base"
+                )
+                log(stop_reason)
+                exit_code = 1
             break
 
         total_chunks = len(chunks)
@@ -569,7 +748,8 @@ def _execute_loop(
                 f"{map_text}\n"
             )
 
-        chunk_prompts: dict[int, str] = {}
+        # Spill rendered prompts to disk and release chunk diff strings immediately to bound peak RAM.
+        chunk_prompt_paths: dict[int, Path] = {}
         for ch in chunks:
             if total_chunks > 1:
                 shard_rules = (
@@ -598,10 +778,11 @@ def _execute_loop(
                     "DIFF_CONTENT": ch.diff_text,
                 },
             )
-            chunk_prompts[ch.index] = prompt_text
-            (run_dir / f"round-{round_num}-chunk-{ch.index}-prompt.md").write_text(
-                prompt_text, encoding="utf-8"
-            )
+            prompt_file = run_dir / f"round-{round_num}-chunk-{ch.index}-prompt.md"
+            prompt_file.write_text(prompt_text, encoding="utf-8")
+            chunk_prompt_paths[ch.index] = prompt_file
+            ch.diff_text = ""
+            del prompt_text
 
         # Step 1: Parallel read-only dual review (with sharding for large diffs)
         if total_chunks > 1:
@@ -622,7 +803,7 @@ def _execute_loop(
 
         def _run_one(rv: str, ch: Any) -> Any:
             with semaphores[rv]:
-                prompt_text = chunk_prompts[ch.index]
+                prompt_text = chunk_prompt_paths[ch.index].read_text(encoding="utf-8")
                 if rv == "codex":
                     return adapters.run_codex_review(
                         repo_dir,
@@ -699,22 +880,35 @@ def _execute_loop(
                     )
 
         if not reviewer_outputs:
-            stop_reason = f"Round {round_num} 所有 Reviewer 均调用失败，终止流程"
+            stop_reason = f"BLOCKED: Round {round_num} 所有 Reviewer 均调用失败，终止流程"
             log(stop_reason)
             exit_code = 1
             break
 
+        # Enforce 100% chunk coverage BEFORE triage or LGTM determination.
         uncovered_chunks = [ch for ch in chunks if chunk_covered.get(ch.index, 0) == 0]
+        if uncovered_chunks:
+            missed = ", ".join(f"[{ch.index}] {ch.label}" for ch in uncovered_chunks)
+            stop_reason = f"BLOCKED: Round {round_num} 存在零覆盖分片（{missed}），拒绝继续裁决或宣布通过"
+            log(stop_reason)
+            exit_code = 1
+            break
+
         total_raw_findings = sum(len(v.get("findings", [])) for v in reviewer_outputs.values())
         if total_raw_findings == 0:
-            if uncovered_chunks:
-                missed = ", ".join(f"[{ch.index}] {ch.label}" for ch in uncovered_chunks)
-                stop_reason = f"Round {round_num} 存在未成功覆盖的分片（{missed}），无法宣布 LGTM，终止流程"
+            needs_verification = False
+            if ledger["ask_human"] or ledger["unclosed_fixes"]:
+                stop_reason = (
+                    f"FUSE: Round {round_num} 无新增评审意见，但仍有 "
+                    f"{len(ledger['ask_human'])} 项未决 ASK_HUMAN / {len(ledger['unclosed_fixes'])} 项未闭合修复"
+                )
                 log(stop_reason)
                 exit_code = 1
             else:
                 stop_reason = f"Round {round_num} 评审全部 LGTM（0 问题），顺利收敛！"
                 log(stop_reason)
+                converged = True
+                exit_code = 0
             break
 
         # Step 2: Gemini 4 Triage / ROI Gate
@@ -746,7 +940,7 @@ def _execute_loop(
                 f"ERROR: {triage_res.error}\n\nSTDOUT:\n{triage_res.raw_stdout}\n\nSTDERR:\n{triage_res.raw_stderr}",
                 encoding="utf-8",
             )
-            stop_reason = warn
+            stop_reason = f"BLOCKED: {warn}"
             exit_code = 1
             break
 
@@ -755,6 +949,23 @@ def _execute_loop(
             json.dumps(triage_data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         decisions = triage_data.get("decisions", [])
+        if not isinstance(decisions, list) or len(decisions) == 0:
+            stop_reason = (
+                f"BLOCKED: Round {round_num} 收到 {total_raw_findings} 条原始评审意见，"
+                "但 Triage 返回空裁决列表，拒绝静默通过"
+            )
+            log(stop_reason)
+            exit_code = 1
+            break
+
+        valid_verdicts = {"FIX", "SIMPLIFY", "WONT_FIX", "ASK_HUMAN"}
+        bad_verdicts = [d.get("verdict") for d in decisions if not isinstance(d, dict) or d.get("verdict") not in valid_verdicts]
+        if bad_verdicts:
+            stop_reason = f"BLOCKED: Round {round_num} Triage 返回非法裁决值: {bad_verdicts[:5]}"
+            log(stop_reason)
+            exit_code = 1
+            break
+
         to_fix = [d for d in decisions if d.get("verdict") in ("FIX", "SIMPLIFY")]
         wont_fix = [d for d in decisions if d.get("verdict") == "WONT_FIX"]
         ask_human = [d for d in decisions if d.get("verdict") == "ASK_HUMAN"]
@@ -770,15 +981,32 @@ def _execute_loop(
             ledger["ask_human"].append({**item, "round": round_num})
 
         if not to_fix:
-            stop_reason = f"Round {round_num} 经 ROI 裁决后无需要自动修复项，收敛结束！"
-            log(stop_reason)
+            needs_verification = False
+            if ledger["ask_human"] or ledger["unclosed_fixes"]:
+                stop_reason = (
+                    f"FUSE: Round {round_num} 存在 {len(ledger['ask_human'])} 项未决 ASK_HUMAN 待人工拍板"
+                    + (f"及 {len(ledger['unclosed_fixes'])} 项未闭合修复" if ledger["unclosed_fixes"] else "")
+                    + "，未闭合"
+                )
+                log(stop_reason)
+                exit_code = 1
+            else:
+                stop_reason = f"Round {round_num} 经 ROI 裁决后无需要自动修复项，收敛结束！"
+                log(stop_reason)
+                converged = True
+                exit_code = 0
             break
 
         if args.dry_run:
             for item in to_fix:
-                ledger["fixed"].append({**item, "round": round_num, "note": "dry-run 未执行修改"})
-            stop_reason = "Dry-run 模式：已完成 Round 1 双审与 ROI 裁决（未修改代码）"
+                ledger["pending_fix"].append({**item, "round": round_num, "note": "dry-run 未执行修改"})
+            stop_reason = (
+                f"BLOCKED (dry-run): Round 1 裁决存在 {len(to_fix)} 项待修复"
+                + (f"及 {len(ledger['ask_human'])} 项待拍板" if ledger["ask_human"] else "")
+                + "（未修改代码，非 PASS）"
+            )
             log(stop_reason)
+            exit_code = 1
             break
 
         # Step 3: Gemini 4 Fixer (with hot-session resume on check-cmd retries + scoped Java Hook)
@@ -790,9 +1018,10 @@ def _execute_loop(
             p = raw.strip().split("#", 1)[0]
             if ":" in p and not p.startswith("/"):
                 p = p.split(":", 1)[0]
-            if p.startswith(("a/", "b/")):
+            p = p.lstrip("./")
+            if p.startswith(("a/", "b/")) and not (repo_dir / p).exists():
                 p = p[2:]
-            return p.lstrip("./")
+            return p
 
         hook_files_set = {
             norm for d in to_fix if d.get("file") for norm in (_normalize_hook_path(str(d["file"])),) if norm
@@ -854,7 +1083,9 @@ def _execute_loop(
                 break
 
             check_timeout = args.check_timeout if args.check_timeout is not None else max(300, args.timeout)
-            ok_check, check_out = run_check_command(repo_dir, args.check_cmd, timeout_sec=check_timeout)
+            ok_check, check_out = run_check_command(
+                repo_dir, args.check_cmd, timeout_sec=check_timeout, adapters_mod=adapters
+            )
             (run_dir / f"round-{round_num}-check-attempt-{attempt}.txt").write_text(
                 check_out, encoding="utf-8"
             )
@@ -870,14 +1101,9 @@ def _execute_loop(
             )
 
         post_fix_tree = snapshot_worktree_tree(repo_dir, git_dir)
-        _, delta_diff, delta_add, delta_del = compute_diff(repo_dir, pre_fix_tree, post_fix_tree)
-        changed_files_set = {
-            p.strip()
-            for p in run_git(
-                repo_dir, ["diff", "--name-only", pre_fix_tree, post_fix_tree], check=False
-            ).stdout.splitlines()
-            if p.strip()
-        }
+        changed_files_set, delta_add, delta_del = compute_diff_summary(
+            repo_dir, pre_fix_tree, post_fix_tree
+        )
         log(f"  本轮修复实际改动: +{delta_add} / -{delta_del} 行（{len(changed_files_set)} 个文件）")
 
         # Bloat guard
@@ -891,22 +1117,40 @@ def _execute_loop(
             log(f"  ⚠️ {warn}")
             warnings.append(warn)
 
-        has_delta = bool(delta_diff.strip())
+        has_delta = bool(changed_files_set)
+        untouched_items: list[str] = []
         if fix_succeeded and has_delta:
-            untouched_items: list[str] = []
             for item in to_fix:
                 norm_target = _normalize_hook_path(str(item.get("file", "")))
                 if norm_target and norm_target not in changed_files_set:
                     untouched_items.append(f"{item.get('id', '?')}({norm_target})")
+                    ledger["unclosed_fixes"].append(
+                        {
+                            **item,
+                            "round": round_num,
+                            "unclosed_reason": f"目标文件 {norm_target} 未被 Fixer 改动",
+                        }
+                    )
                 else:
                     ledger["fixed"].append({**item, "round": round_num})
             if untouched_items:
                 warn = (
-                    f"Round {round_num} 以下批准修复项的目标文件未被改动（未记为已修复，请核查是否漏修）: "
+                    f"Round {round_num} 以下批准修复项的目标文件未被改动（未记为已修复，熔断停止）: "
                     + ", ".join(untouched_items)
                 )
                 log(f"  ⚠️ {warn}")
                 warnings.append(warn)
+        else:
+            reason = (
+                "Fixer 执行或校验失败"
+                if not fix_succeeded
+                else "Fixer 未产生任何实际代码改动"
+            )
+            for item in to_fix:
+                ledger["unclosed_fixes"].append(
+                    {**item, "round": round_num, "unclosed_reason": reason}
+                )
+
         ledger["rounds"].append(
             {
                 "round": round_num,
@@ -915,6 +1159,7 @@ def _execute_loop(
                 "delta_added": delta_add,
                 "delta_deleted": delta_del,
                 "fix_succeeded": fix_succeeded,
+                "untouched_items": untouched_items,
             }
         )
         (run_dir / "ledger.json").write_text(
@@ -923,7 +1168,7 @@ def _execute_loop(
 
         if not fix_succeeded:
             stop_reason = (
-                f"Round {round_num} 修复或校验未通过，提前停止（日志已自动保留；如需回滚本轮改动："
+                f"FUSE: Round {round_num} 修复或校验未通过，提前停止（日志已自动保留；如需回滚本轮改动："
                 f"git diff {pre_fix_tree} / git checkout {pre_fix_tree} -- .）"
             )
             log(stop_reason)
@@ -931,12 +1176,42 @@ def _execute_loop(
             break
 
         if not has_delta:
-            stop_reason = f"Round {round_num} Fixer 未产生实际代码改动，提前停止"
+            stop_reason = f"FUSE: Round {round_num} Fixer 未产生实际代码改动，必修项未闭合，熔断停止"
             log(stop_reason)
+            exit_code = 1
             break
 
+        if untouched_items:
+            stop_reason = (
+                f"FUSE: Round {round_num} 存在未触及的目标修复文件（{', '.join(untouched_items)}），"
+                "防止增量复审漏审，熔断停止"
+            )
+            log(stop_reason)
+            exit_code = 1
+            break
+
+        needs_verification = True
         prev_round_tree = pre_fix_tree
         current_tree = post_fix_tree
+
+        if round_num == args.max_rounds:
+            stop_reason = (
+                f"FUSE: 已达最大轮次上限 ({args.max_rounds})，"
+                f"Round {round_num} 修复改动尚未经下一轮复审验证"
+            )
+            log(stop_reason)
+            exit_code = 1
+            break
+
+    # Fail-closed invariant: never exit 0 unless cleanly converged with no unverified or unclosed items.
+    if exit_code == 0 and (
+        not converged
+        or needs_verification
+        or ledger["ask_human"]
+        or ledger["unclosed_fixes"]
+        or ledger["pending_fix"]
+    ):
+        exit_code = 1
 
     keep_run_dir = args.keep_logs or exit_code != 0
     report = build_report(

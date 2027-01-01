@@ -4,12 +4,16 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+OK_AGY_STATUSES = frozenset({"OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "DONE"})
+BAD_AGY_STATUSES = frozenset({"ERROR", "FAILED", "FAIL", "TIMEOUT", "CANCELLED", "CANCELED"})
 
 
 @dataclass
@@ -22,6 +26,170 @@ class AgentResult:
     duration_sec: float
     error: str | None = None
     conversation_id: str | None = None
+
+
+def _pgrp_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_pgrp(proc: subprocess.Popen[str], pgid: int, grace_sec: float = 5.0) -> None:
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not _pgrp_alive(pgid):
+            return
+        time.sleep(0.05)
+    if _pgrp_alive(pgid) or proc.poll() is None:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_subprocess_in_pgrp(
+    cmd: list[str] | str,
+    *,
+    cwd: str | Path,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
+    timeout: float | None = None,
+    shell: bool = False,
+    grace_sec: float = 5.0,
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess in its own process group and kill the entire group on timeout/cancel."""
+    proc = subprocess.Popen(
+        cmd,
+        shell=shell,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    pgid = proc.pid
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=proc.returncode,
+            stdout=stdout or "",
+            stderr=stderr or "",
+        )
+    except subprocess.TimeoutExpired:
+        _terminate_pgrp(proc, pgid, grace_sec=grace_sec)
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        raise
+    except BaseException:
+        _terminate_pgrp(proc, pgid, grace_sec=grace_sec)
+        raise
+    finally:
+        if proc.poll() is None or _pgrp_alive(pgid):
+            _terminate_pgrp(proc, pgid, grace_sec=min(grace_sec, 1.0))
+
+
+def _validate_value(val: Any, schema: dict[str, Any], path: str = "$") -> str | None:
+    expected_type = schema.get("type")
+    if expected_type is not None:
+        if expected_type == "object" and not isinstance(val, dict):
+            return f"{path}: expected object, got {type(val).__name__}"
+        if expected_type == "array" and not isinstance(val, list):
+            return f"{path}: expected array, got {type(val).__name__}"
+        if expected_type == "string" and not isinstance(val, str):
+            return f"{path}: expected string, got {type(val).__name__}"
+        if expected_type == "integer" and (not isinstance(val, int) or isinstance(val, bool)):
+            return f"{path}: expected integer, got {type(val).__name__}"
+        if expected_type == "number" and (not isinstance(val, (int, float)) or isinstance(val, bool)):
+            return f"{path}: expected number, got {type(val).__name__}"
+        if expected_type == "boolean" and not isinstance(val, bool):
+            return f"{path}: expected boolean, got {type(val).__name__}"
+        if expected_type == "null" and val is not None:
+            return f"{path}: expected null, got {type(val).__name__}"
+
+    if "enum" in schema and val not in schema["enum"]:
+        return f"{path}: value {val!r} not in enum {schema['enum']}"
+
+    if isinstance(val, dict):
+        for req_key in schema.get("required", ()):
+            if req_key not in val:
+                return f"{path}: missing required key {req_key!r}"
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            if schema.get("additionalProperties") is False:
+                extra = [k for k in val if k not in props]
+                if extra:
+                    return f"{path}: unexpected additional properties {extra}"
+            for k, sub_schema in props.items():
+                if k in val and isinstance(sub_schema, dict):
+                    err = _validate_value(val[k], sub_schema, f"{path}.{k}")
+                    if err:
+                        return err
+
+    if isinstance(val, list) and isinstance(schema.get("items"), dict):
+        item_schema = schema["items"]
+        for idx, item in enumerate(val):
+            err = _validate_value(item, item_schema, f"{path}[{idx}]")
+            if err:
+                return err
+
+    return None
+
+
+def validate_against_schema(data: Any, schema_path: Path) -> str | None:
+    if not schema_path.is_file():
+        return None
+    try:
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"schema load error: {exc}"
+    if not isinstance(schema, dict) or not schema:
+        return None
+    return _validate_value(data, schema, "$")
+
+
+def _check_agy_envelope_error(raw_stdout: str) -> str | None:
+    """Inspect outer AGY JSON/stream-json envelope for terminal failure status or error field."""
+    outer = _try_parse_json(raw_stdout)
+    if not isinstance(outer, dict):
+        return None
+    env_obj = outer
+    if outer.get("event") == "result":
+        res_payload = outer.get("result")
+        if not isinstance(res_payload, dict) or len(res_payload) == 0:
+            return "agy 返回空 result 终态"
+        env_obj = res_payload
+
+    if "status" in env_obj:
+        raw_status = str(env_obj.get("status") or "").strip()
+        upper = raw_status.upper()
+        if not upper or upper in BAD_AGY_STATUSES or upper not in OK_AGY_STATUSES:
+            err_detail = str(env_obj.get("error") or "").strip()
+            return f"agy 返回非成功终态 status={raw_status or '<empty>'}" + (
+                f": {err_detail}" if err_detail else ""
+            )
+
+    err_field = env_obj.get("error")
+    if err_field is not None and str(err_field).strip():
+        return f"agy 返回错误: {str(err_field).strip()}"
+
+    return None
 
 
 def _build_hook_env(
@@ -203,31 +371,30 @@ def run_codex_review(
     codex_env["CAVEMAN_DEFAULT_MODE"] = (os.environ.get("GPT_CAVEMAN_MODE") or "").strip() or "off"
 
     try:
-        proc = subprocess.run(
+        proc = run_subprocess_in_pgrp(
             cmd,
-            input=prompt,
-            text=True,
-            capture_output=True,
-            cwd=str(repo_dir),
+            cwd=repo_dir,
             env=codex_env,
+            input_text=prompt,
             timeout=timeout_sec,
         )
         duration = time.monotonic() - start
         file_content = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
-        data = extract_structured_json(file_content, ("summary", "findings"))
-        if data is None:
-            data = extract_structured_json(proc.stdout, ("summary", "findings"))
 
-        if proc.returncode != 0 and data is None:
+        if proc.returncode != 0:
             return AgentResult(
                 provider="codex",
                 ok=False,
                 data=None,
-                raw_stdout=proc.stdout,
+                raw_stdout=file_content or proc.stdout,
                 raw_stderr=proc.stderr,
                 duration_sec=duration,
                 error=f"codex exec 退出码 {proc.returncode}: {proc.stderr.strip()[:400]}",
             )
+
+        data = extract_structured_json(file_content, ("summary", "findings"))
+        if data is None:
+            data = extract_structured_json(proc.stdout, ("summary", "findings"))
         if data is None:
             return AgentResult(
                 provider="codex",
@@ -237,6 +404,17 @@ def run_codex_review(
                 raw_stderr=proc.stderr,
                 duration_sec=duration,
                 error="无法从 codex 输出中解析符合 Schema 的 JSON",
+            )
+        schema_err = validate_against_schema(data, schema_path)
+        if schema_err:
+            return AgentResult(
+                provider="codex",
+                ok=False,
+                data=None,
+                raw_stdout=file_content or proc.stdout,
+                raw_stderr=proc.stderr,
+                duration_sec=duration,
+                error=f"codex 输出不符合 Schema: {schema_err}",
             )
         return AgentResult(
             provider="codex",
@@ -312,17 +490,16 @@ def run_agy_structured(
     cmd.extend(["-p", prompt_arg])
 
     try:
-        proc = subprocess.run(
+        proc = run_subprocess_in_pgrp(
             cmd,
-            text=True,
-            capture_output=True,
-            cwd=str(repo_dir),
+            cwd=repo_dir,
             env=_build_hook_env(skip_java_hook=True),
             timeout=timeout_sec + 30,
         )
         duration = time.monotonic() - start
-        data = extract_structured_json(proc.stdout, required_keys)
-        if proc.returncode != 0 and data is None:
+        if proc.returncode != 0:
+            env_err = _check_agy_envelope_error(proc.stdout)
+            detail = env_err or proc.stderr.strip()[:400] or f"退出码 {proc.returncode}"
             return AgentResult(
                 provider=role_name,
                 ok=False,
@@ -330,8 +507,22 @@ def run_agy_structured(
                 raw_stdout=proc.stdout,
                 raw_stderr=proc.stderr,
                 duration_sec=duration,
-                error=f"agy 退出码 {proc.returncode}: {proc.stderr.strip()[:400]}",
+                error=f"agy 退出码 {proc.returncode}: {detail}",
             )
+
+        env_err = _check_agy_envelope_error(proc.stdout)
+        if env_err:
+            return AgentResult(
+                provider=role_name,
+                ok=False,
+                data=None,
+                raw_stdout=proc.stdout,
+                raw_stderr=proc.stderr,
+                duration_sec=duration,
+                error=env_err,
+            )
+
+        data = extract_structured_json(proc.stdout, required_keys)
         if data is None:
             return AgentResult(
                 provider=role_name,
@@ -341,6 +532,17 @@ def run_agy_structured(
                 raw_stderr=proc.stderr,
                 duration_sec=duration,
                 error="无法从 agy 输出中解析符合 Schema 的 JSON",
+            )
+        schema_err = validate_against_schema(data, schema_path)
+        if schema_err:
+            return AgentResult(
+                provider=role_name,
+                ok=False,
+                data=None,
+                raw_stdout=proc.stdout,
+                raw_stderr=proc.stderr,
+                duration_sec=duration,
+                error=f"agy ({role_name}) 输出不符合 Schema: {schema_err}",
             )
         return AgentResult(
             provider=role_name,
@@ -405,11 +607,9 @@ def run_agy_fixer(
     cmd.extend(["-p", prompt_arg])
 
     try:
-        proc = subprocess.run(
+        proc = run_subprocess_in_pgrp(
             cmd,
-            text=True,
-            capture_output=True,
-            cwd=str(repo_dir),
+            cwd=repo_dir,
             env=_build_hook_env(skip_java_hook=False, hook_files=hook_files),
             timeout=timeout_sec + 30,
         )
@@ -417,14 +617,12 @@ def run_agy_fixer(
         envelope = extract_structured_json(proc.stdout, ("status",)) or _try_parse_json(proc.stdout)
         returned_cid = conversation_id
         response_text = proc.stdout.strip()
-        env_error = None
+        env_error = _check_agy_envelope_error(proc.stdout)
         if isinstance(envelope, dict):
             if envelope.get("conversation_id"):
                 returned_cid = str(envelope["conversation_id"])
             if isinstance(envelope.get("response"), str):
                 response_text = envelope["response"].strip()
-            if str(envelope.get("status", "")).upper() == "ERROR":
-                env_error = str(envelope.get("error") or "agy 返回 status=ERROR")
 
         if proc.returncode != 0 or env_error:
             err_msg = env_error or proc.stderr.strip()[:400] or f"退出码 {proc.returncode}"
