@@ -571,7 +571,9 @@ def classify_failure(exit_code, st, err_text, stderr_str, fin_reason):
 failure_kind = classify_failure(rc, status, error_msg, stderr_tail, finished_reason)
 
 stage_result_path = run_stage / "result.txt"
-result_path = out_dir / "result.txt"
+run_id = run_stage.name.lstrip(".").replace("run.", "", 1) or str(os.getpid())
+per_run_result_path = out_dir / f"result.{run_id}.txt"
+latest_result_path = out_dir / "result.txt"
 # Only publish response text to result.txt on clean success; on failure wipe stale result.txt
 # while preserving raw.json + stderr.log for diagnostics.
 publish_text = response if rc == 0 else ""
@@ -601,7 +603,7 @@ meta = {
     "flow_stage": os.environ.get("FLOW_STAGE", "").strip() or None,
     "result_bytes": result_bytes,
     "result_dir": str(out_dir),
-    "result_file": str(result_path),
+    "result_file": str(per_run_result_path),
 }
 meta_text = json.dumps(meta, ensure_ascii=False, indent=2)
 (run_stage / "meta.json").write_text(meta_text, encoding="utf-8")
@@ -617,13 +619,14 @@ def atomic_copy_to(src: Path, dst: Path) -> None:
             os.unlink(tmp_name)
         raise
 
-# Publish artifacts to shared out_dir atomically under a short flock while keeping private
-# run_stage copies intact for this run's own rc/stats/--save-result steps.
+# Publish an immutable per-run result file (reported as result_file=) plus latest result.txt alias
+# atomically under flock so concurrent runs sharing --out-dir cannot overwrite each other's result_file.
 lock_path = out_dir / ".publish.flock"
 with lock_path.open("a+", encoding="utf-8") as lkf:
     fcntl.flock(lkf.fileno(), fcntl.LOCK_EX)
     try:
-        atomic_copy_to(stage_result_path, result_path)
+        atomic_copy_to(stage_result_path, per_run_result_path)
+        atomic_copy_to(stage_result_path, latest_result_path)
         atomic_copy_to(run_stage / "meta.json", out_dir / "meta.json")
         if prompt_path == run_stage / "prompt.txt" and prompt_path.exists():
             atomic_copy_to(prompt_path, out_dir / "prompt.txt")
@@ -661,7 +664,7 @@ kv("total_tokens", total_tokens)
 kv("finished_reason", finished_reason)
 kv("result_bytes", result_bytes)
 kv("result_dir", out_dir)
-kv("result_file", result_path)
+kv("result_file", per_run_result_path)
 if error_msg:
     kv("error", error_msg.splitlines()[0][:240])
 PY

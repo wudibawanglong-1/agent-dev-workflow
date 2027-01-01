@@ -592,29 +592,45 @@ PY
       fi
 
       # Verify any commits added between orig_head and cur_head_before_abort match the exact prefix of
-      # our cherry-pick sequence (author identity + author timestamp + commit message). If an external
-      # commit arrived concurrently, refuse both abort and reset to avoid losing external work.
+      # our cherry-pick sequence by BOTH commit metadata AND git patch-id equivalence. If an external
+      # or amended commit arrived concurrently, refuse abort/reset to avoid losing external work.
       only_our_commits="1"
       if [[ "$cur_head_before_abort" != "$orig_head" ]]; then
         if ! python3 - "$repo_root_real" "$orig_head" "$cur_head_before_abort" "${commits[@]}" <<'PY'
 import subprocess, sys
 repo, orig_head, cur_head = sys.argv[1], sys.argv[2], sys.argv[3]
 src_commits = sys.argv[4:]
-def git(*args):
-    return subprocess.run(["git", "-C", repo, *args], text=True, capture_output=True)
+def git(*args, input_bytes=None):
+    return subprocess.run(["git", "-C", repo, *args], input=input_bytes, capture_output=True)
 if git("merge-base", "--is-ancestor", orig_head, cur_head).returncode != 0:
     sys.exit(1)
 rev = git("rev-list", "--reverse", f"{orig_head}..{cur_head}")
 if rev.returncode != 0:
     sys.exit(1)
-advanced = [ln.strip() for ln in rev.stdout.splitlines() if ln.strip()]
+advanced = [ln.strip() for ln in rev.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
 if len(advanced) > len(src_commits):
     sys.exit(1)
 fmt = "%an%x00%ae%x00%at%x00%B"
+def patch_id_for(sha):
+    diff_res = git("diff-tree", "--root", "-p", "--binary", sha)
+    if diff_res.returncode != 0:
+        return None
+    if not diff_res.stdout:
+        return ""
+    pid_res = git("patch-id", "--stable", input_bytes=diff_res.stdout)
+    if pid_res.returncode != 0:
+        return None
+    line = pid_res.stdout.decode("utf-8", errors="replace").strip()
+    return line.split()[0] if line else ""
+
 for adv, src in zip(advanced, src_commits):
     r_adv = git("show", "-s", f"--format={fmt}", adv)
     r_src = git("show", "-s", f"--format={fmt}", src)
     if r_adv.returncode != 0 or r_src.returncode != 0 or r_adv.stdout != r_src.stdout:
+        sys.exit(1)
+    pid_adv = patch_id_for(adv)
+    pid_src = patch_id_for(src)
+    if pid_adv is None or pid_src is None or pid_adv != pid_src:
         sys.exit(1)
 sys.exit(0)
 PY
@@ -630,13 +646,16 @@ PY
         exit 4
       fi
 
-      had_cp_state="0"
       if [[ -e "$repo_git_dir/CHERRY_PICK_HEAD" || -d "$repo_git_dir/sequencer" ]]; then
-        had_cp_state="1"
-        git -C "$repo_root_real" cherry-pick --abort >/dev/null 2>&1 || true
+        if ! git -C "$repo_root_real" cherry-pick --abort >/dev/null 2>&1; then
+          echo "Warning: git cherry-pick --abort failed (possible concurrent local edits); preserving repo state without git reset --hard." >&2
+          printf 'landed=error\ntarget_branch=%s\nworktree_dir=%s\nworktree_branch=%s\nerror=cherry_pick_abort_failed_preserving_state\n' \
+            "$orig_target_branch" "$wt_dir_real" "$wt_branch"
+          exit 4
+        fi
       fi
 
-      # Verify post-abort state: never run an unguarded ancestry-only `reset --hard`.
+      # Verify post-abort state: never fall back to `git reset --hard` if HEAD didn't return cleanly.
       cur_branch_post="$(git -C "$repo_root_real" symbolic-ref --short HEAD 2>/dev/null || true)"
       cur_head_post="$(git -C "$repo_root_real" rev-parse HEAD 2>/dev/null || true)"
       if [[ "$cur_branch_post" != "$orig_target_branch" ]]; then
@@ -646,15 +665,10 @@ PY
         exit 4
       fi
       if [[ "$cur_head_post" != "$orig_head" ]]; then
-        # Only reset if we proved this exact HEAD was created by our own cherry-pick sequencer AND no external commit arrived.
-        if [[ "$had_cp_state" == "1" && "$cur_head_post" == "$cur_head_before_abort" ]]; then
-          git -C "$repo_root_real" reset --hard -q "$orig_head"
-        else
-          echo "Warning: HEAD (${cur_head_post}) does not match orig_head (${orig_head}) without provable cherry-pick state; refusing git reset --hard." >&2
-          printf 'landed=error\ntarget_branch=%s\nworktree_dir=%s\nworktree_branch=%s\nerror=external_head_drift_during_rollback\n' \
-            "$orig_target_branch" "$wt_dir_real" "$wt_branch"
-          exit 4
-        fi
+        echo "Warning: HEAD (${cur_head_post}) did not return to orig_head (${orig_head}) after abort; refusing git reset --hard to preserve state." >&2
+        printf 'landed=error\ntarget_branch=%s\nworktree_dir=%s\nworktree_branch=%s\nerror=external_head_drift_during_rollback\n' \
+          "$orig_target_branch" "$wt_dir_real" "$wt_branch"
+        exit 4
       fi
 
       if [[ -n "$conflicts" ]]; then

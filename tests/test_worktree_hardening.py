@@ -349,6 +349,64 @@ class TestWorktreeHardening(unittest.TestCase):
             finally:
                 self._cleanup_wt(repo, wt_dir)
 
+    def test_failed_land_rollback_patch_id_rejects_amended_commit_and_clean_conflict_aborts_to_orig_head(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-wt-patchid-") as td:
+            repo = _init_repo(Path(td))
+            c = _wt("create", "--repo", str(repo), "--name", "patchid")
+            self.assertEqual(c.returncode, 0, c.stderr)
+            wt_dir = _parse_kv(c.stdout)["worktree_dir"]
+            try:
+                (Path(wt_dir) / "ok1.txt").write_text("c1\n", encoding="utf-8")
+                _git(Path(wt_dir), "add", "-A")
+                _git(Path(wt_dir), "commit", "-m", "batch c1")
+
+                (Path(wt_dir) / "app.txt").write_text("wt-side\n", encoding="utf-8")
+                _git(Path(wt_dir), "add", "-A")
+                _git(Path(wt_dir), "commit", "-m", "batch c2 conflict")
+
+                (repo / "app.txt").write_text("main-side\n", encoding="utf-8")
+                _git(repo, "add", "-A")
+                _git(repo, "commit", "-m", "main diverge")
+                orig_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+                # 1. Clean multi-commit conflict (no external interference) -> exit 3 and HEAD restored to orig_head
+                res_clean = _wt("land", "--repo", str(repo), "--worktree", wt_dir)
+                self.assertEqual(res_clean.returncode, 3, res_clean.stdout + res_clean.stderr)
+                self.assertEqual(_git(repo, "rev-parse", "HEAD").stdout.strip(), orig_head)
+
+                # 2. Hook replaces c1 with an amended commit having IDENTICAL author/timestamp/message
+                #    but a DIFFERENT tree/patch -> patch-id mismatch MUST refuse rollback and preserve state!
+                _git(repo, "config", "core.hooksPath", str(repo / ".git/hooks"))
+                sentinel = repo / ".amend_ran"
+                hook_path = repo / ".git/hooks/post-commit"
+                hook_path.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -e\n"
+                    f'if [ ! -f "{sentinel}" ]; then\n'
+                    f'  touch "{sentinel}"\n'
+                    f'  echo "extra_amended_data" >> "{repo}/ok1.txt"\n'
+                    f'  git -C "{repo}" add ok1.txt\n'
+                    f'  new_tree="$(git -C "{repo}" write-tree)"\n'
+                    f'  parent_sha="$(git -C "{repo}" rev-parse HEAD^)"\n'
+                    f'  msg="$(git -C "{repo}" show -s --format=%B HEAD)"\n'
+                    f'  export GIT_AUTHOR_NAME="$(git -C "{repo}" show -s --format=%an HEAD)"\n'
+                    f'  export GIT_AUTHOR_EMAIL="$(git -C "{repo}" show -s --format=%ae HEAD)"\n'
+                    f'  export GIT_AUTHOR_DATE="$(git -C "{repo}" show -s --format=@%at HEAD)"\n'
+                    f'  amended="$(printf "%s" "$msg" | git -C "{repo}" commit-tree "$new_tree" -p "$parent_sha")"\n'
+                    f'  git -C "{repo}" update-ref refs/heads/feat/work "$amended"\n'
+                    "fi\n",
+                    encoding="utf-8",
+                )
+                hook_path.chmod(hook_path.stat().st_mode | stat.S_IXUSR)
+
+                res_amend = _wt("land", "--repo", str(repo), "--worktree", wt_dir)
+                self.assertEqual(res_amend.returncode, 4, res_amend.stdout + res_amend.stderr)
+                self.assertIn("external_head_drift_during_rollback", res_amend.stdout)
+                self.assertIn("extra_amended_data", (repo / "ok1.txt").read_text(encoding="utf-8"))
+                _git(repo, "cherry-pick", "--abort", check=False)
+            finally:
+                self._cleanup_wt(repo, wt_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

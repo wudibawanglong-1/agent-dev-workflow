@@ -835,24 +835,35 @@ def _execute_loop(
         def _run_one(rv: str, ch: Any) -> Any:
             with semaphores[rv]:
                 prompt_text = chunk_prompt_paths[ch.index].read_text(encoding="utf-8")
-                if rv == "codex":
-                    return adapters.run_codex_review(
+                try:
+                    if rv == "codex":
+                        return adapters.run_codex_review(
+                            repo_dir,
+                            prompt_text,
+                            review_schema,
+                            args.codex_model,
+                            args.codex_effort,
+                            args.timeout,
+                        )
+                    return adapters.run_agy_structured(
                         repo_dir,
                         prompt_text,
                         review_schema,
-                        args.codex_model,
-                        args.codex_effort,
+                        ("summary", "findings"),
+                        args.agy_review_model,
+                        "gemini",
                         args.timeout,
                     )
-                return adapters.run_agy_structured(
-                    repo_dir,
-                    prompt_text,
-                    review_schema,
-                    ("summary", "findings"),
-                    args.agy_review_model,
-                    "gemini",
-                    args.timeout,
-                )
+                except getattr(adapters, "CancelledError", RuntimeError) as exc:
+                    return adapters.AgentResult(
+                        provider=rv,
+                        ok=False,
+                        data=None,
+                        raw_stdout="",
+                        raw_stderr="",
+                        duration_sec=0.0,
+                        error=str(exc),
+                    )
 
         seen_finding_ids: set[str] = set()
         max_pool = max(1, len(reviewers) * min(args.chunk_workers, total_chunks))

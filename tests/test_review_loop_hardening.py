@@ -293,6 +293,43 @@ class TestReviewHelperAndChunkingHardening(unittest.TestCase):
                 reconstructed.append(rest[first_nl + 1 :])
             self.assertEqual("".join(reconstructed), body_line, f"{mod_name} dropped/corrupted characters")
 
+        # Also verify streaming disk splitter on a real git repo giant single-line hunk
+        with tempfile.TemporaryDirectory(prefix="test-stream-split-") as td:
+            repo = _init_git_repo(Path(td))
+            big_f = repo / "src/GiantLine.txt"
+            big_f.parent.mkdir(parents=True)
+            big_f.write_text("", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "init")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            payload_line = "".join(f"{i:09d}|" for i in range(450)) + "\n"
+            big_f.write_text(payload_line, encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "giant line")
+
+            out_dir = Path(td) / "stream_out"
+            chunks, _, _ = self.chunking.stream_diff_chunks_to_dir(
+                repo,
+                base_sha,
+                "HEAD",
+                out_dir=out_dir,
+                max_lines=100,
+                max_chars=300,
+                max_single_chunk_chars=300,
+            )
+            self.assertGreater(len(chunks), 12)
+            recon = []
+            for ch in chunks:
+                self.assertEqual(ch.diff_text, "")
+                assert ch.diff_file is not None
+                txt = ch.diff_file.read_text(encoding="utf-8")
+                self.assertLessEqual(len(txt), 300)
+                idx_at = txt.index("@@ ")
+                nl_after = txt.index("\n", idx_at)
+                recon.append(txt[nl_after + 1 :])
+            self.assertEqual("".join(recon), "+" + payload_line)
+
 
 class TestReviewLoopCliGates(unittest.TestCase):
     @classmethod

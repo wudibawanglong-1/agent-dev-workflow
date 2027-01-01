@@ -17,8 +17,20 @@ OK_AGY_STATUSES = frozenset({"OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "DONE"})
 BAD_AGY_STATUSES = frozenset({"ERROR", "FAILED", "FAIL", "TIMEOUT", "CANCELLED", "CANCELED"})
 MAX_DIAGNOSTIC_CHARS = 65_536
 
-_ACTIVE_PGRPS_LOCK = threading.Lock()
+_ACTIVE_PGRPS_LOCK = threading.RLock()
 _ACTIVE_PGRPS: dict[int, subprocess.Popen[str]] = {}
+_CANCELLED = False
+
+
+class CancelledError(RuntimeError):
+    """Raised when an adapter subprocess launch is attempted after cancellation began."""
+
+
+def reset_cancellation() -> None:
+    """Reset module-level cancellation flag (intended for test isolation)."""
+    global _CANCELLED
+    with _ACTIVE_PGRPS_LOCK:
+        _CANCELLED = False
 
 
 @dataclass
@@ -71,9 +83,13 @@ def _clip_diag(text: str, limit: int = MAX_DIAGNOSTIC_CHARS) -> str:
     return text[:half] + "\n... [DIAGNOSTIC OUTPUT CLIPPED] ...\n" + text[-half:]
 
 
-def terminate_all_active_pgrps(grace_sec: float = 2.0) -> None:
-    """Terminate all active subprocess groups registered by adapters (used on SIGTERM/SIGINT/atexit)."""
+def terminate_all_active_pgrps(grace_sec: float = 2.0, *, cancel: bool = True) -> None:
+    """Mark cancellation under lock first so queued worker threads cannot spawn new children,
+    then terminate (TERM->KILL) all active subprocess groups."""
+    global _CANCELLED
     with _ACTIVE_PGRPS_LOCK:
+        if cancel:
+            _CANCELLED = True
         active = list(_ACTIVE_PGRPS.items())
     if not active:
         return
@@ -117,19 +133,21 @@ def run_subprocess_in_pgrp(
     grace_sec: float = 5.0,
 ) -> subprocess.CompletedProcess[str]:
     """Run a subprocess in its own process group and kill the entire group on timeout/cancel."""
-    proc = subprocess.Popen(
-        cmd,
-        shell=shell,
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    pgid = proc.pid
     with _ACTIVE_PGRPS_LOCK:
+        if _CANCELLED:
+            raise CancelledError("subprocess launch blocked: shutdown/cancellation already in progress")
+        proc = subprocess.Popen(
+            cmd,
+            shell=shell,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        pgid = proc.pid
         _ACTIVE_PGRPS[pgid] = proc
     try:
         stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
@@ -302,20 +320,43 @@ def _parse_agy_terminal_envelope(raw_stdout: str) -> tuple[dict[str, Any] | None
     return terminal, None
 
 
+def _parse_strict_json_object(text: str) -> dict[str, Any] | None:
+    """Strictly parse a single top-level JSON object (direct JSON or a single outer fenced block).
+    Rejects JSON arrays, primitives, multiple blocks, or arbitrary embedded fragments."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        pass
+    m = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", stripped)
+    if m:
+        try:
+            obj = json.loads(m.group(1).strip())
+            return obj if isinstance(obj, dict) else None
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
 def _extract_from_validated_terminal(
     terminal: dict[str, Any], required_keys: tuple[str, ...]
 ) -> dict[str, Any] | None:
-    """Extract structured JSON strictly from validated terminal payload fields (never raw stdout)."""
+    """Extract structured JSON strictly from validated terminal payload fields.
+    Requires a top-level dict (rejects arrays like [p0_obj, lgtm_obj] or embedded fragments)."""
     for field in ("structured_output", "response", "final_response", "output"):
         if field not in terminal:
             continue
         val = terminal[field]
-        if isinstance(val, dict) and all(k in val for k in required_keys):
-            return val
+        if isinstance(val, dict):
+            return val if all(k in val for k in required_keys) else None
         if isinstance(val, str) and val.strip():
-            extracted = extract_structured_json(val, required_keys)
-            if extracted is not None:
-                return extracted
+            parsed = _parse_strict_json_object(val)
+            if isinstance(parsed, dict) and all(k in parsed for k in required_keys):
+                return parsed
+            return None
     return None
 
 
@@ -530,8 +571,8 @@ def run_codex_review(
                 error="codex 未生成最终结果文件 (-o 输出为空)",
             )
 
-        # Parse strictly from the authoritative -o output file (never fall back to stdout).
-        parsed_file = _try_parse_json(file_content)
+        # Parse strictly from the authoritative -o output file as a single JSON object (never arrays or stdout).
+        parsed_file = _parse_strict_json_object(file_content)
         data = (
             parsed_file
             if isinstance(parsed_file, dict) and all(k in parsed_file for k in ("summary", "findings"))

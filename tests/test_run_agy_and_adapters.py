@@ -571,6 +571,13 @@ class TestRunGptHardening(unittest.TestCase):
             self.assertEqual(saved_ok.read_text(encoding="utf-8").strip(), "PASS_PAYLOAD")
             self.assertFalse(saved_fail.exists())
 
+            # Verify immutable per-run result_file= paths are distinct and preserved
+            kv_ok = dict(ln.split("=", 1) for ln in r_ok.stdout.splitlines() if "=" in ln)
+            kv_fail = dict(ln.split("=", 1) for ln in r_fail.stdout.splitlines() if "=" in ln)
+            self.assertNotEqual(kv_ok.get("result_file"), kv_fail.get("result_file"))
+            self.assertEqual(Path(kv_ok["result_file"]).read_text(encoding="utf-8").strip(), "PASS_PAYLOAD")
+            self.assertEqual(Path(kv_fail["result_file"]).read_text(encoding="utf-8"), "")
+
 
 class TestReviewLoopAdaptersHardening(unittest.TestCase):
     def _load_adapters(self):
@@ -723,6 +730,32 @@ class TestReviewLoopAdaptersHardening(unittest.TestCase):
             empty_schema.write_text("{}", encoding="utf-8")
             self.assertIsNotNone(mod.validate_against_schema({"summary": "LGTM", "findings": []}, empty_schema))
             self.assertIsNotNone(mod.validate_against_schema({"summary": "LGTM", "findings": []}, Path(td) / "missing.json"))
+
+            # 5. AGY status=SUCCESS returning a JSON array [p0_obj, lgtm_obj] MUST be rejected (no array unwrapping!)
+            def agy_array_payload(*_args, **_kwargs):
+                arr = [
+                    {"summary": "P0 found", "findings": []},
+                    {"summary": "LGTM", "findings": []},
+                ]
+                return subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=json.dumps({"status": "SUCCESS", "response": json.dumps(arr)}),
+                    stderr="",
+                )
+
+            with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/agy"):
+                with mock.patch.object(mod, "run_subprocess_in_pgrp", side_effect=agy_array_payload):
+                    r5 = mod.run_agy_structured(Path(td), "p", review_schema, ("summary", "findings"))
+            self.assertFalse(r5.ok)
+
+            # 6. Cancellation flag blocks any queued subprocess spawn race
+            mod.terminate_all_active_pgrps(grace_sec=0.1, cancel=True)
+            try:
+                with self.assertRaises(mod.CancelledError):
+                    mod.run_subprocess_in_pgrp([sys.executable, "-c", "print(1)"], cwd=td, timeout=5)
+            finally:
+                mod.reset_cancellation()
 
     def test_run_subprocess_in_pgrp_kills_grandchild_on_timeout(self) -> None:
         mod = self._load_adapters()

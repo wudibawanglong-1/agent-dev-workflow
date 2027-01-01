@@ -172,6 +172,145 @@ def _git_diff_char_len(
     return total
 
 
+def _git_stat_for_paths(
+    repo_dir: Path, from_ref: str, to_ref: str, git_paths: list[str]
+) -> str:
+    dedup_paths = list(dict.fromkeys(git_paths))
+    return subprocess.run(
+        ["git", "diff", "-M", "--stat", from_ref, to_ref, "--", *dedup_paths],
+        cwd=str(repo_dir),
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _stream_file_diff_parts_to_dir(
+    repo_dir: Path,
+    from_ref: str,
+    to_ref: str,
+    git_paths: list[str],
+    next_path_fn,
+    max_chars: int = MAX_SINGLE_CHUNK_CHARS,
+) -> list[Path]:
+    """Stream git diff line-by-line for a single file (or small group) and flush each completed
+    <= max_chars part directly to disk, keeping peak RAM O(max_chars) even for multi-MB diffs."""
+    dedup_paths = list(dict.fromkeys(git_paths))
+    proc = subprocess.Popen(
+        ["git", "diff", "-M", from_ref, to_ref, "--", *dedup_paths],
+        cwd=str(repo_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    written: list[Path] = []
+
+    def _flush_text(content: str) -> None:
+        out_p = next_path_fn()
+        out_p.write_text(content, encoding="utf-8")
+        written.append(out_p)
+
+    header_lines: list[str] = []
+    header = ""
+    budget = max_chars
+    saw_hunk = False
+    cur_hunk_hdr = ""
+    hunk_cont_idx = 0
+    cur_buf: list[str] = []
+    cur_len = 0
+
+    def _cont_hdr(idx: int) -> str:
+        if idx == 0:
+            return cur_hunk_hdr
+        base = cur_hunk_hdr.rstrip("\r\n")
+        return f"{base} [continued part {idx + 1}]\n"
+
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            if not saw_hunk:
+                if line.startswith("@@ "):
+                    saw_hunk = True
+                    header = "".join(header_lines)
+                    header_lines.clear()
+                    if len(header) > max_chars // 2:
+                        header = header[: max_chars // 2]
+                        if header and not header.endswith("\n"):
+                            header += "\n"
+                    budget = max(64, max_chars - len(header))
+                    cur_hunk_hdr = line
+                    hunk_cont_idx = 0
+                    cur_buf = [line]
+                    cur_len = len(line)
+                else:
+                    header_lines.append(line)
+                continue
+
+            if line.startswith("@@ "):
+                if cur_buf and cur_len + len(line) > budget:
+                    _flush_text(header + "".join(cur_buf))
+                    cur_buf = []
+                    cur_len = 0
+                cur_hunk_hdr = line
+                hunk_cont_idx = 0
+                cur_buf.append(line)
+                cur_len += len(line)
+                continue
+
+            if cur_len + len(line) <= budget:
+                cur_buf.append(line)
+                cur_len += len(line)
+                continue
+
+            # Flush existing accumulated hunk lines before starting a continuation part.
+            has_body = len(cur_buf) > 1 or (len(cur_buf) == 1 and not cur_buf[0].startswith("@@ "))
+            if has_body:
+                _flush_text(header + "".join(cur_buf))
+                cur_buf = []
+                cur_len = 0
+                hunk_cont_idx += 1
+                active_hdr = _cont_hdr(hunk_cont_idx)
+                cur_buf = [active_hdr]
+                cur_len = len(active_hdr)
+
+            if cur_len + len(line) <= budget:
+                cur_buf.append(line)
+                cur_len += len(line)
+                continue
+
+            # Giant single line exceeding remaining budget -> slice with advancing cursor directly to disk.
+            active_hdr = cur_buf[0] if cur_buf else _cont_hdr(hunk_cont_idx)
+            cur_buf = []
+            cur_len = 0
+            pos = 0
+            while pos < len(line):
+                line_budget = max(1, budget - len(active_hdr))
+                seg = line[pos : pos + line_budget]
+                _flush_text(header + active_hdr + seg)
+                pos += len(seg)
+                hunk_cont_idx += 1
+                active_hdr = _cont_hdr(hunk_cont_idx)
+
+        if saw_hunk:
+            if cur_buf:
+                _flush_text(header + "".join(cur_buf))
+        elif header_lines:
+            # Non-hunk diff (e.g., pure rename/mode change); stream in <= max_chars slices.
+            raw_hdr = "".join(header_lines)
+            pos = 0
+            while pos < len(raw_hdr):
+                seg = raw_hdr[pos : pos + max_chars]
+                _flush_text(seg)
+                pos += len(seg)
+    finally:
+        _, err = proc.communicate()
+
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, proc.args, stderr=err)
+    return written
+
+
 def _git_diff_for_paths(
     repo_dir: Path, from_ref: str, to_ref: str, git_paths: list[str]
 ) -> tuple[str, str]:
@@ -534,22 +673,80 @@ def stream_diff_chunks_to_dir(
     out_dir.mkdir(parents=True, exist_ok=True)
     descriptors: list[DiffChunk] = []
     seq = 0
+
+    def _next_diff_path() -> Path:
+        nonlocal seq
+        seq += 1
+        return out_dir / f"{prefix}-{seq}.diff"
+
     for fl in packed_file_lists:
-        batch_chunks = _make_chunks_for_files(
-            repo_dir,
-            from_ref,
-            to_ref,
-            fl,
-            max_single_chunk_chars=max_single_chunk_chars,
-        )
-        for ch in batch_chunks:
-            seq += 1
-            diff_file = out_dir / f"{prefix}-{seq}.diff"
-            diff_file.write_text(ch.diff_text, encoding="utf-8")
-            ch.diff_text = ""
-            ch.diff_file = diff_file
-            descriptors.append(ch)
-        del batch_chunks
+        git_paths = [p for f in fl for p in f.git_paths]
+        diff_len = _git_diff_char_len(repo_dir, from_ref, to_ref, git_paths)
+        if diff_len <= max_single_chunk_chars:
+            stat = _git_stat_for_paths(repo_dir, from_ref, to_ref, git_paths)
+            diff_file = _next_diff_path()
+            proc = subprocess.Popen(
+                ["git", "diff", "-M", from_ref, to_ref, "--", *list(dict.fromkeys(git_paths))],
+                cwd=str(repo_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None
+            with diff_file.open("wb") as fh:
+                while True:
+                    buf = proc.stdout.read(65536)
+                    if not buf:
+                        break
+                    fh.write(buf)
+            _, err = proc.communicate()
+            if proc.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    proc.returncode, proc.args, stderr=err.decode("utf-8", errors="replace")
+                )
+            descriptors.append(
+                DiffChunk(
+                    index=0,
+                    total=0,
+                    label=_chunk_label(fl),
+                    files=[f.path for f in fl],
+                    added=sum(f.added for f in fl),
+                    deleted=sum(f.deleted for f in fl),
+                    stat=stat,
+                    diff_text="",
+                    truncated=False,
+                    diff_file=diff_file,
+                )
+            )
+        else:
+            # Oversized group/file: stream each file line-by-line into <= max_single_chunk_chars parts on disk.
+            for fc in fl:
+                stat = _git_stat_for_paths(repo_dir, from_ref, to_ref, list(fc.git_paths))
+                part_paths = _stream_file_diff_parts_to_dir(
+                    repo_dir,
+                    from_ref,
+                    to_ref,
+                    list(fc.git_paths),
+                    _next_diff_path,
+                    max_chars=max_single_chunk_chars,
+                )
+                base_label = _chunk_label([fc])
+                total_parts = len(part_paths)
+                for p_idx, part_file in enumerate(part_paths, 1):
+                    label = f"{base_label} [part {p_idx}/{total_parts}]" if total_parts > 1 else base_label
+                    descriptors.append(
+                        DiffChunk(
+                            index=0,
+                            total=0,
+                            label=label,
+                            files=[fc.path],
+                            added=fc.added if p_idx == 1 else 0,
+                            deleted=fc.deleted if p_idx == 1 else 0,
+                            stat=stat,
+                            diff_text="",
+                            truncated=False,
+                            diff_file=part_file,
+                        )
+                    )
 
     total = len(descriptors)
     for idx, ch in enumerate(descriptors, 1):
