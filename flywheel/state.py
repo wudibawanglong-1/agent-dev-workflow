@@ -83,6 +83,22 @@ def now_iso() -> str:
     return datetime.now(SGT).isoformat(timespec="seconds")
 
 
+def parse_iso_utc(ts: str) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp (including trailing 'Z' or offset) normalized to UTC."""
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=SGT)
+    return parsed.astimezone(timezone.utc)
+
+
 class StateStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -115,6 +131,118 @@ class StateStore:
                 (key, value, now_iso()),
             )
 
+    def delete_kv(self, key: str) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM kv WHERE key=?", (key,))
+
+    # --- Shared daily evaluation budget & failure retry tracking ---
+    @staticmethod
+    def _today_sgt_str(now_dt: Optional[datetime] = None) -> str:
+        cur = now_dt.astimezone(SGT) if now_dt is not None else datetime.now(SGT)
+        return cur.strftime("%Y-%m-%d")
+
+    def get_daily_eval_count(self, date_str: Optional[str] = None) -> int:
+        day = date_str or self._today_sgt_str()
+        raw = self.get_kv(f"eval_budget:{day}")
+        if not raw:
+            return 0
+        try:
+            data = json.loads(raw)
+            return int(data.get("count", 0))
+        except (ValueError, TypeError, AttributeError):
+            return 0
+
+    def consume_daily_eval_budget(
+        self,
+        scope: str,
+        fingerprint: str,
+        *,
+        date_str: Optional[str] = None,
+    ) -> int:
+        day = date_str or self._today_sgt_str()
+        key = f"eval_budget:{day}"
+        raw = self.get_kv(key)
+        data: Dict[str, Any] = {"count": 0, "entries": []}
+        if raw:
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except ValueError:
+                pass
+        count = int(data.get("count", 0)) + 1
+        entries = list(data.get("entries") or [])[-19:]
+        entries.append({"scope": scope, "fp": fingerprint, "at": now_iso()})
+        self.set_kv(key, json.dumps({"count": count, "entries": entries}, ensure_ascii=False))
+        return count
+
+    def get_eval_failure(self, scope: str, fingerprint: str) -> Optional[Dict[str, Any]]:
+        raw = self.get_kv(f"eval_fail:{scope}:{fingerprint}")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
+    def record_eval_failure(
+        self,
+        scope: str,
+        fingerprint: str,
+        *,
+        failure_kind: str,
+        error: str = "",
+        max_attempts: Optional[int] = None,
+        now_dt: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        prev = self.get_eval_failure(scope, fingerprint) or {}
+        attempts = int(prev.get("attempts", 0)) + 1
+        kind = (failure_kind or "error").strip().lower()
+        cap = int(max_attempts) if max_attempts is not None else (2 if kind == "schema_error" else 3)
+        exhausted = attempts >= cap
+
+        cur = (now_dt.astimezone(SGT) if now_dt is not None else datetime.now(SGT))
+        if exhausted:
+            cooldown_hours = 24 * 7
+        elif kind == "schema_error":
+            cooldown_hours = 12 * attempts
+        else:
+            cooldown_hours = 6 * attempts
+        cooldown_until = (cur + timedelta(hours=cooldown_hours)).isoformat(timespec="seconds")
+
+        rec: Dict[str, Any] = {
+            "attempts": attempts,
+            "max_attempts": cap,
+            "last_failure_kind": kind,
+            "last_error": (error or "")[:240],
+            "last_attempt_at": cur.isoformat(timespec="seconds"),
+            "cooldown_until": cooldown_until,
+            "exhausted": exhausted,
+        }
+        self.set_kv(f"eval_fail:{scope}:{fingerprint}", json.dumps(rec, ensure_ascii=False))
+        return rec
+
+    def clear_eval_failure(self, scope: str, fingerprint: str) -> None:
+        self.delete_kv(f"eval_fail:{scope}:{fingerprint}")
+
+    def eval_failure_block_reason(
+        self,
+        scope: str,
+        fingerprint: str,
+        *,
+        now_dt: Optional[datetime] = None,
+    ) -> Optional[str]:
+        rec = self.get_eval_failure(scope, fingerprint)
+        if not rec:
+            return None
+        if rec.get("exhausted"):
+            return "eval_retry_exhausted"
+        cd_dt = parse_iso_utc(str(rec.get("cooldown_until") or ""))
+        cur_utc = (now_dt.astimezone(timezone.utc) if now_dt is not None else datetime.now(timezone.utc))
+        if cd_dt is not None and cd_dt > cur_utc:
+            return "eval_failure_cooldown"
+        return None
     # --- Runs ---
     def get_run(self, source: str, source_id: str) -> Optional[Dict[str, Any]]:
         with self._conn() as conn:
@@ -151,6 +279,8 @@ class StateStore:
 
     def upsert_run(self, record: Dict[str, Any]) -> None:
         ts = now_iso()
+        cursor = record.get("cursor") or {}
+        new_max_step = int(cursor.get("max_step") or 0)
         with self._conn() as conn:
             conn.execute(
                 """
@@ -170,7 +300,7 @@ class StateStore:
                     signals_json=excluded.signals_json,
                     status=CASE
                         WHEN runs.origin='evaluation' THEN 'ignored'
-                        WHEN runs.status='evaluated' AND excluded.evaluated_cursor <= runs.evaluated_cursor THEN 'evaluated'
+                        WHEN runs.status IN ('evaluated', 'failed_exhausted') AND ? <= runs.evaluated_cursor THEN runs.status
                         ELSE excluded.status
                     END,
                     updated_at=excluded.updated_at
@@ -183,13 +313,14 @@ class StateStore:
                     record.get("workflow_key", ""),
                     record.get("stage", ""),
                     json.dumps(record.get("skills", []), ensure_ascii=False),
-                    json.dumps(record.get("cursor", {}), ensure_ascii=False),
+                    json.dumps(cursor, ensure_ascii=False),
                     record.get("ended_at", ""),
                     json.dumps(record.get("signals", {}), ensure_ascii=False),
                     int(record.get("evaluated_cursor", 0)),
                     record.get("status", "scanned"),
                     record.get("retry_at", ""),
                     ts,
+                    new_max_step,
                 ),
             )
 

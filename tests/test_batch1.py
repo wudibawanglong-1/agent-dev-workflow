@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -65,6 +66,89 @@ class TestBatch1Scanner(unittest.TestCase):
             self.assertIn("shared_branch_ci_violation", dossier)
             self.assertNotIn("11111111-1111-1111-1111-111111111111", dossier)
 
+    def test_synthetic_benchmark_signal_detection_and_reentry_on_new_steps(self) -> None:
+        """Deterministic PR-gate benchmark covering all 5 high-signal detectors and evaluated_cursor re-entry."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg = AppConfig(repo_root=REPO_ROOT, state_dir=t / "state", db_path=t / "state/state.sqlite")
+            store = StateStore(cfg.db_path)
+            fake_brain = t / "brain"
+
+            fixtures = [
+                ("bench-branch", [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>/orchestrator 需求ID：71000001</USER_REQUEST>", "created_at": "2026-12-26T10:00:00Z"},
+                    {"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>怎么构建这个分支 不构建test呢</USER_REQUEST>", "created_at": "2026-12-26T10:05:00Z"},
+                ], "shared_branch_ci_violation"),
+                ("bench-baseline", [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>/review-loop 需求ID：71000002</USER_REQUEST>", "created_at": "2026-12-26T10:00:00Z"},
+                    {"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>为什么会扫描到没改到的文件，为什么这么多p0</USER_REQUEST>", "created_at": "2026-12-26T10:05:00Z"},
+                ], "review_baseline_pollution"),
+                ("bench-pushback", [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>/orchestrator 需求ID：71000003</USER_REQUEST>", "created_at": "2026-12-26T10:00:00Z"},
+                    {"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>这个方案偏重，错了</USER_REQUEST>", "created_at": "2026-12-26T10:05:00Z"},
+                    {"step_index": 2, "type": "USER_INPUT", "content": "<USER_REQUEST>漏了校验，为什么不改</USER_REQUEST>", "created_at": "2026-12-26T10:06:00Z"},
+                ], "repeated_user_pushback"),
+                ("bench-bloat", [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>/prd-to-design 需求ID：71000004</USER_REQUEST>", "created_at": "2026-12-26T10:00:00Z"},
+                    {"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>方案偏重，做一下减法</USER_REQUEST>", "created_at": "2026-12-26T10:05:00Z"},
+                ], "output_bloat_or_heavy_review"),
+                ("bench-sandbox", [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>/gpt 需求ID：71000005</USER_REQUEST>", "created_at": "2026-12-26T10:00:00Z"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "codex --sandbox read-only"}}]},
+                    {"step_index": 2, "type": "TOOL_RESULT", "content": "Error: Read-only file system"},
+                ], "sandbox_write_conflict"),
+            ]
+
+            for cid, lines, _ in fixtures:
+                log_dir = fake_brain / f"{cid}/.system_generated/logs"
+                log_dir.mkdir(parents=True)
+                (log_dir / "transcript.jsonl").write_text(
+                    "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n",
+                    encoding="utf-8",
+                )
+
+            stats = scan_incremental(store, cfg, agy_ui_root=fake_brain, agy_cli_root=t / "empty", max_age_days=30)
+            self.assertEqual(stats.combat_runs, 5)
+            self.assertEqual(stats.high_signal_runs, 5)
+
+            for cid, _, expected_flag in fixtures:
+                row = store.get_run("agy-ui", cid)
+                self.assertIsNotNone(row)
+                flags = set(json.loads(row["signals_json"]).get("flags", []))
+                self.assertIn(expected_flag, flags, f"Missing {expected_flag} on {cid}")
+
+            # Verify evaluated session re-enters scanned queue when new steps arrive (evaluated_cursor fix)
+            target_tx = fake_brain / "bench-branch/.system_generated/logs/transcript.jsonl"
+            store.mark_run_status("agy-ui", "bench-branch", "evaluated", evaluated_cursor=1)
+            self.assertEqual(store.get_run("agy-ui", "bench-branch")["status"], "evaluated")
+
+            # Append step 2 with new friction -> must transition back to 'scanned'
+            with target_tx.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "step_index": 2,
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>为什么又漏了回归测试</USER_REQUEST>",
+                    "created_at": "2026-12-26T10:10:00Z",
+                }, ensure_ascii=False) + "\n")
+
+            s2 = scan_incremental(store, cfg, agy_ui_root=fake_brain, agy_cli_root=t / "empty", max_age_days=30)
+            self.assertEqual(s2.parsed_files, 1)
+            refreshed = store.get_run("agy-ui", "bench-branch")
+            self.assertEqual(refreshed["status"], "scanned")
+            self.assertEqual(refreshed["evaluated_cursor"], 1)
+            self.assertEqual(json.loads(refreshed["cursor_json"])["max_step"], 2)
+
+            # Re-evaluating at max_step=2 and touching mtime without new steps stays 'evaluated'
+            store.mark_run_status("agy-ui", "bench-branch", "evaluated", evaluated_cursor=2)
+            st = target_tx.stat()
+            os.utime(target_tx, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            scan_incremental(store, cfg, agy_ui_root=fake_brain, agy_cli_root=t / "empty", max_age_days=30)
+            self.assertEqual(store.get_run("agy-ui", "bench-branch")["status"], "evaluated")
+
+    @unittest.skipUnless(
+        os.environ.get("FLYWHEEL_RUN_LIVE_REPLAY") == "1",
+        "Opt-in live 30-day transcript replay benchmark (set FLYWHEEL_RUN_LIVE_REPLAY=1 to run)",
+    )
     def test_real_3week_replay_5_benchmark_cases(self) -> None:
         """Batch 1 Hard Gate: Replay 5 known real-world benchmark incidents from the past 3 weeks."""
         if not AGY_UI_BRAIN.is_dir():

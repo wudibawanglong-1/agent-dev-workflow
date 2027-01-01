@@ -46,6 +46,8 @@ orch_stats = _load_sibling(
 
 DEFAULT_METRICS_TABLE_NAME = "交付度量"
 LEDGER_DECISION_RE = re.compile(r"`(FIX|SIMPLIFY|WONT_FIX)`")
+DEFAULT_METRICS_LARK_TIMEOUT_SEC = float(os.environ.get("FLOW_METRICS_LARK_TIMEOUT_SEC", "12"))
+DEFAULT_METRICS_DEADLINE_SEC = float(os.environ.get("FLOW_METRICS_DEADLINE_SEC", "25"))
 
 METRICS_TABLE_FIELDS: list[dict[str, Any]] = [
     {"name": "deliverable_id", "type": "text", "description": "独立发版交付单元唯一键（与需求台账 1:1 对齐）"},
@@ -177,12 +179,16 @@ def ensure_metrics_table(cfg: dict[str, Any], table_name: str | None = None, per
 
 
 def _current_workflow_sha(repo_root: Path = WORKFLOW_REPO_ROOT) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--short=7", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "unknown"
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
 
 
@@ -560,53 +566,59 @@ def _spawn_post_flow_flywheel(
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    _, cfg = _load_config_with_path()
-    tbl = ensure_metrics_table(cfg)
-    metrics_tid = tbl["table_id"]
-    ledger_rec = flow_feishu._get_record(cfg, args.deliverable_id)
-    ledgers = [Path(p).expanduser() for p in (args.ledger or [])]
-    collected = collect_local_metrics(args.deliverable_id, ledger_record=ledger_rec, extra_ledgers=ledgers)
-    existing = _get_metrics_record(cfg["base_token"], metrics_tid, args.deliverable_id)
-    fields = build_upsert_fields(collected, existing, args)
+    call_timeout = float(os.environ.get("FLOW_METRICS_LARK_TIMEOUT_SEC", str(DEFAULT_METRICS_LARK_TIMEOUT_SEC)))
+    total_deadline = float(os.environ.get("FLOW_METRICS_DEADLINE_SEC", str(DEFAULT_METRICS_DEADLINE_SEC)))
+    with flow_feishu.lark_timeout_budget(
+        call_timeout=call_timeout,
+        total_deadline_sec=total_deadline,
+    ):
+        _, cfg = _load_config_with_path()
+        tbl = ensure_metrics_table(cfg)
+        metrics_tid = tbl["table_id"]
+        ledger_rec = flow_feishu._get_record(cfg, args.deliverable_id)
+        ledgers = [Path(p).expanduser() for p in (args.ledger or [])]
+        collected = collect_local_metrics(args.deliverable_id, ledger_record=ledger_rec, extra_ledgers=ledgers)
+        existing = _get_metrics_record(cfg["base_token"], metrics_tid, args.deliverable_id)
+        fields = build_upsert_fields(collected, existing, args)
 
-    if args.dry_run:
-        print(json.dumps({"ok": True, "dry_run": True, "table_id": metrics_tid, "fields": fields}, ensure_ascii=False, indent=2))
+        if args.dry_run:
+            print(json.dumps({"ok": True, "dry_run": True, "table_id": metrics_tid, "fields": fields}, ensure_ascii=False, indent=2))
+            return 0
+
+        if existing and existing.get("record_id"):
+            payload = json.dumps({"update_records": {existing["record_id"]: fields}}, ensure_ascii=False)
+            flow_feishu._run_lark([
+                "base", "+record-batch-update",
+                "--base-token", cfg["base_token"],
+                "--table-id", metrics_tid,
+                "--json", payload,
+            ])
+            action = "updated"
+        else:
+            payload = json.dumps({"create_records": [fields]}, ensure_ascii=False)
+            flow_feishu._run_lark([
+                "base", "+record-batch-create",
+                "--base-token", cfg["base_token"],
+                "--table-id", metrics_tid,
+                "--json", payload,
+            ])
+            action = "created"
+
+        flywheel_spawned = False
+        if not args.no_flywheel:
+            stage_val = fields["stage"][0] if isinstance(fields.get("stage"), list) and fields["stage"] else "TESTING"
+            flywheel_spawned = _spawn_post_flow_flywheel(
+                args.deliverable_id, stage_val, fields, collected, ledger_rec
+            )
+
+        print(json.dumps({
+            "ok": True,
+            "action": action,
+            "table_id": metrics_tid,
+            "flywheel_spawned": flywheel_spawned,
+            "fields": fields,
+        }, ensure_ascii=False))
         return 0
-
-    if existing and existing.get("record_id"):
-        payload = json.dumps({"update_records": {existing["record_id"]: fields}}, ensure_ascii=False)
-        flow_feishu._run_lark([
-            "base", "+record-batch-update",
-            "--base-token", cfg["base_token"],
-            "--table-id", metrics_tid,
-            "--json", payload,
-        ])
-        action = "updated"
-    else:
-        payload = json.dumps({"create_records": [fields]}, ensure_ascii=False)
-        flow_feishu._run_lark([
-            "base", "+record-batch-create",
-            "--base-token", cfg["base_token"],
-            "--table-id", metrics_tid,
-            "--json", payload,
-        ])
-        action = "created"
-
-    flywheel_spawned = False
-    if not args.no_flywheel:
-        stage_val = fields["stage"][0] if isinstance(fields.get("stage"), list) and fields["stage"] else "TESTING"
-        flywheel_spawned = _spawn_post_flow_flywheel(
-            args.deliverable_id, stage_val, fields, collected, ledger_rec
-        )
-
-    print(json.dumps({
-        "ok": True,
-        "action": action,
-        "table_id": metrics_tid,
-        "flywheel_spawned": flywheel_spawned,
-        "fields": fields,
-    }, ensure_ascii=False))
-    return 0
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
@@ -685,8 +697,14 @@ def main() -> int:
     p_sum.set_defaults(func=cmd_summary)
 
     args = parser.parse_args()
+    call_timeout = float(os.environ.get("FLOW_METRICS_LARK_TIMEOUT_SEC", str(DEFAULT_METRICS_LARK_TIMEOUT_SEC)))
+    total_deadline = float(os.environ.get("FLOW_METRICS_DEADLINE_SEC", str(DEFAULT_METRICS_DEADLINE_SEC)))
     try:
-        return args.func(args)
+        with flow_feishu.lark_timeout_budget(
+            call_timeout=call_timeout,
+            total_deadline_sec=total_deadline,
+        ):
+            return args.func(args)
     except Exception as exc:
         if getattr(args, "best_effort", False):
             print(json.dumps({"ok": False, "best_effort": True, "warning": str(exc)}, ensure_ascii=False))

@@ -145,8 +145,13 @@ def parse_agy_transcript(
             except json.JSONDecodeError:
                 continue  # Safe against trailing partial JSONL write
 
-            step_idx = int(step.get("step_index", max_step) or 0)
-            max_step = max(max_step, step_idx)
+            raw_step_idx = step.get("step_index")
+            if raw_step_idx is not None:
+                step_idx = int(raw_step_idx)
+                max_step = max(max_step, step_idx)
+            else:
+                max_step += 1
+                step_idx = max_step
             ts = str(step.get("created_at") or "")
             if ts:
                 last_ts = ts

@@ -6,11 +6,15 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Tuple
+from unittest import mock
 
+from flywheel import cli as fw_cli
 from flywheel.config import AppConfig
 from flywheel.evaluate import CodexIsolatedEvaluator, EvalResult, parse_eval_json
-from flywheel.gitops import create_proposal_pr, sync_from_origin
+from flywheel.gitops import SyncResult, create_proposal_pr, sync_from_origin
 from flywheel.notify import build_pr_card, send_personal_card
+from flywheel.scan import ScanStats
 from flywheel.state import StateStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -141,6 +145,186 @@ class TestBatch2GitOpsSafety(unittest.TestCase):
             res = sync_from_origin(cfg, store)
             self.assertEqual(res.status, "blocked_dirty")
             self.assertEqual(target_file.read_text(), "# Small\nuser_mode_b_edit\n")
+
+    def test_proposal_worktree_pins_origin_main_and_excludes_dev_branch_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            _, local = self._init_temp_repo(t)
+            origin_main_sha = subprocess.run(
+                ["git", "-C", str(local), "rev-parse", "origin/main"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+            # Checkout a local dev branch ahead of origin/main with unreleased changes
+            subprocess.run(["git", "-C", str(local), "checkout", "-b", "feat/unreleased-dev"], check=True, capture_output=True)
+            (local / "dev_only_secret.txt").write_text("do not ship\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(local), "add", "dev_only_secret.txt"], check=True)
+            subprocess.run(["git", "-C", str(local), "commit", "-m", "wip dev"], check=True, capture_output=True)
+
+            cfg = AppConfig(repo_root=local, state_dir=t / "state", db_path=t / "state/state.sqlite")
+            ev = EvalResult(
+                ok=True, decision="propose", target="small", root_cause="fix_rule", fix_layer="L4",
+                summary="tighten rule1", hypothesis="better", counter_risk="none",
+                primary_metric="m1", guardrail_metric="m2",
+                edits=[{"path": "skills/core/small/SKILL.md", "find": "rule1", "replace": "rule1-tight"}],
+            )
+            res = create_proposal_pr(cfg, "FW-0010", ev, dry_run=True)
+            self.assertTrue(res.ok, res.detail)
+            self.assertEqual(res.base_sha, origin_main_sha)
+            self.assertNotIn("dev_only_secret.txt", res.diff_stat)
+
+            # Remove origin/main ref -> create_proposal_pr must abort, never fall back to dev HEAD
+            subprocess.run(["git", "-C", str(local), "update-ref", "-d", "refs/remotes/origin/main"], check=True)
+            res_missing = create_proposal_pr(cfg, "FW-0011", ev, dry_run=True)
+            self.assertFalse(res_missing.ok)
+            self.assertIn("origin_main_unverified", res_missing.detail)
+
+
+class TestBatch2DryRunDivergedAndRetryCaps(unittest.TestCase):
+    def test_dry_run_in_tick_and_post_flow_is_strictly_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg = AppConfig(repo_root=REPO_ROOT, state_dir=t / "state", db_path=t / "state/state.sqlite")
+            store = StateStore(cfg.db_path)
+            store.upsert_run({
+                "source": "agy-ui", "source_id": "conv-dry-1", "origin": "combat",
+                "workflow_key": "demand:888001", "stage": "Implementation",
+                "ended_at": "2025-01-01T10:00:00+08:00", "status": "scanned",
+                "cursor": {"max_step": 3},
+                "signals": {"core_skills": ["orchestrator"], "flags": ["shared_branch_ci_violation"], "pushbacks": []},
+            })
+            store.upsert_watch({
+                "proposal_id": "FW-DRY1", "target": "orchestrator", "effective_sha": "abc",
+                "criteria": {"root_cause": "shared_branch_ci_violation"}, "required_samples": 1,
+                "observations": [], "deadline": "2099-01-01T00:00:00+08:00", "status": "watching",
+                "created_at": "2024-01-01T00:00:00+08:00",
+            })
+
+            with mock.patch.object(fw_cli, "load_config", return_value=cfg), \
+                 mock.patch.object(fw_cli, "sync_from_origin") as m_sync, \
+                 mock.patch.object(fw_cli, "scan_incremental", return_value=ScanStats(0, 0, 0, 0)) as m_scan, \
+                 mock.patch.object(fw_cli, "CodexIsolatedEvaluator") as m_eval, \
+                 mock.patch.object(fw_cli, "create_proposal_pr") as m_pr, \
+                 mock.patch.object(fw_cli, "send_personal_card") as m_card, \
+                 mock.patch("sys.stdout"):
+                rc_tick = fw_cli.main(["tick", "--mode", "daily", "--dry-run", "--deliver"])
+                self.assertEqual(rc_tick, 0)
+                rc_pf = fw_cli.main([
+                    "post-flow", "req-888001", "--req-id", "888001", "--stage", "TESTING",
+                    "--metrics-json", json.dumps({"hotfix_count": 1}),
+                    "--dry-run", "--deliver",
+                ])
+                self.assertEqual(rc_pf, 0)
+
+            m_sync.assert_not_called()
+            m_eval.assert_not_called()
+            m_pr.assert_not_called()
+            m_card.assert_not_called()
+            self.assertTrue(all(call.kwargs.get("dry_run") is True for call in m_scan.call_args_list))
+            # SQLite state remains completely untouched
+            self.assertEqual(store.get_run("agy-ui", "conv-dry-1")["status"], "scanned")
+            self.assertEqual(store.list_watches(status="watching")[0]["proposal_id"], "FW-DRY1")
+            self.assertEqual(store.get_daily_eval_count(), 0)
+
+    def test_blocked_diverged_aborts_tick_and_post_flow_evaluation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg = AppConfig(repo_root=REPO_ROOT, state_dir=t / "state", db_path=t / "state/state.sqlite")
+            store = StateStore(cfg.db_path)
+            store.upsert_run({
+                "source": "agy-ui", "source_id": "conv-div-1", "origin": "combat",
+                "workflow_key": "demand:888002", "stage": "Implementation",
+                "ended_at": "2025-01-01T10:00:00+08:00", "status": "scanned",
+                "cursor": {"max_step": 3},
+                "signals": {"core_skills": ["orchestrator"], "flags": ["shared_branch_ci_violation"], "pushbacks": []},
+            })
+
+            with mock.patch.object(fw_cli, "load_config", return_value=cfg), \
+                 mock.patch.object(fw_cli, "sync_from_origin", return_value=SyncResult(status="blocked_diverged", synced_sha="deadbeef")), \
+                 mock.patch.object(fw_cli, "scan_incremental", return_value=ScanStats(0, 0, 0, 0)), \
+                 mock.patch.object(fw_cli, "CodexIsolatedEvaluator") as m_eval, \
+                 mock.patch("sys.stdout"):
+                self.assertEqual(fw_cli.main(["tick", "--mode", "daily"]), 0)
+                self.assertEqual(fw_cli.main([
+                    "post-flow", "req-888002", "--req-id", "888002", "--stage", "TESTING",
+                    "--metrics-json", json.dumps({"hotfix_count": 1}),
+                ]), 0)
+                m_eval.assert_not_called()
+
+    def test_failed_event_eval_enforces_cooldown_attempt_cap_and_shared_daily_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg = AppConfig(
+                repo_root=REPO_ROOT,
+                state_dir=t / "state",
+                db_path=t / "state/state.sqlite",
+                max_daily_roots=2,
+            )
+            store = StateStore(cfg.db_path)
+            eval_calls = {"n": 0}
+
+            def failing_eval(_dossier: str, **_kw) -> EvalResult:
+                eval_calls["n"] += 1
+                return EvalResult(ok=False, failure_kind="schema_error", raw_error="bad json")
+
+            mock_inst = mock.MagicMock()
+            mock_inst.evaluate.side_effect = failing_eval
+
+            with mock.patch.object(fw_cli, "load_config", return_value=cfg), \
+                 mock.patch.object(fw_cli, "sync_from_origin", return_value=SyncResult(status="up_to_date")), \
+                 mock.patch.object(fw_cli, "scan_incremental", return_value=ScanStats(0, 0, 0, 0)), \
+                 mock.patch.object(fw_cli, "CodexIsolatedEvaluator", return_value=mock_inst), \
+                 mock.patch("sys.stdout"):
+                # Attempt 1 fails with schema_error and enters cooldown
+                rc1 = fw_cli.main([
+                    "post-flow", "req-fail-1", "--stage", "TESTING",
+                    "--metrics-json", json.dumps({"hotfix_count": 1}),
+                ])
+                self.assertEqual(rc1, 1)
+                self.assertEqual(eval_calls["n"], 1)
+
+                # Immediate repeated calls 2..5 MUST NOT invoke evaluator due to cooldown
+                for _ in range(4):
+                    rc_cd = fw_cli.main([
+                        "post-flow", "req-fail-1", "--stage", "TESTING",
+                        "--metrics-json", json.dumps({"hotfix_count": 1}),
+                    ])
+                    self.assertEqual(rc_cd, 0)
+                self.assertEqual(eval_calls["n"], 1)
+
+                # Simulate cooldown expiration -> Attempt 2 fails -> exhausted (cap=2 for schema_error)
+                import hashlib
+                dedup_hash = hashlib.sha256("req-fail-1:TESTING:metric:hotfix_rework".encode()).hexdigest()[:16]
+                rec = store.get_eval_failure("post_flow", dedup_hash)
+                rec["cooldown_until"] = "2020-01-01T00:00:00+08:00"
+                store.set_kv(f"eval_fail:post_flow:{dedup_hash}", json.dumps(rec))
+
+                rc2 = fw_cli.main([
+                    "post-flow", "req-fail-1", "--stage", "TESTING",
+                    "--metrics-json", json.dumps({"hotfix_count": 1}),
+                ])
+                self.assertEqual(rc2, 1)
+                self.assertEqual(eval_calls["n"], 2)
+                self.assertTrue(store.get_eval_failure("post_flow", dedup_hash)["exhausted"])
+
+                # Even after advancing past cooldown, exhausted event is permanently blocked
+                rec2 = store.get_eval_failure("post_flow", dedup_hash)
+                rec2["cooldown_until"] = "2020-01-01T00:00:00+08:00"
+                store.set_kv(f"eval_fail:post_flow:{dedup_hash}", json.dumps(rec2))
+                rc3 = fw_cli.main([
+                    "post-flow", "req-fail-1", "--stage", "TESTING",
+                    "--metrics-json", json.dumps({"hotfix_count": 1}),
+                ])
+                self.assertEqual(rc3, 0)
+                self.assertEqual(eval_calls["n"], 2)
+
+                # Shared daily budget (max_daily_roots=2) is now exhausted -> a brand-new event is also skipped!
+                rc4 = fw_cli.main([
+                    "post-flow", "req-brand-new", "--stage", "TESTING",
+                    "--metrics-json", json.dumps({"hotfix_count": 1}),
+                ])
+                self.assertEqual(rc4, 0)
+                self.assertEqual(eval_calls["n"], 2)
 
 
 if __name__ == "__main__":

@@ -26,10 +26,19 @@ def _load_module(name: str, path: Path):
 
 flow_feishu = _load_module("flow_feishu", FLOW_SCRIPTS / "flow_feishu.py")
 flow_metrics = _load_module("flow_metrics", FLOW_SCRIPTS / "flow_metrics.py")
+handoff_window = _load_module("handoff_window", FLOW_SCRIPTS / "handoff_window.py")
 orch_stats = _load_module(
     "orch_stats_for_flow",
     REPO_ROOT / "skills/workflow/orchestrator/scripts/orch_stats.py",
 )
+
+
+def _apply_fake_patch(store_rec: dict, fields: dict) -> None:
+    for k, v in fields.items():
+        if k == "status" and isinstance(v, list):
+            store_rec[k] = v[0] if v else None
+        else:
+            store_rec[k] = v
 
 
 class TestFlowFeishuPartialMerge(unittest.TestCase):
@@ -51,9 +60,10 @@ class TestFlowFeishuPartialMerge(unittest.TestCase):
         self.assertIn("repo-a@feat/alpha (feature=4444444, verified=-, deploy=-)", flow_feishu._format_targets(entries2))
 
     def test_cmd_patch_repo_scoped_blocker_and_target_isolation(self) -> None:
-        initial_rec = {
+        state_rec = {
             "record_id": "rec_demo_1",
             "deliverable_id": "req-100",
+            "status": "DELIVERING",
             "targets": "repo-a@feat/100 (feature=aaa1111, verified=-, deploy=-)",
             "blocker": "[repo-a] [BLOCKED] sit env down\n[repo-b] [FUSE] schema mismatch\n[上线阻塞] Nacos key pending",
             "提测日期": None,
@@ -63,11 +73,13 @@ class TestFlowFeishuPartialMerge(unittest.TestCase):
         def fake_run_lark(args: list[str], retry_1254291: bool = True) -> dict:
             if "+record-batch-update" in args:
                 payload = json.loads(args[args.index("--json") + 1])
-                captured_updates.append(payload["update_records"]["rec_demo_1"])
+                patch = payload["update_records"]["rec_demo_1"]
+                captured_updates.append(patch)
+                _apply_fake_patch(state_rec, patch)
             return {"ok": True, "data": {}}
 
         with mock.patch.object(flow_feishu, "_load_config", return_value={"base_token": "b", "table_id": "t"}), \
-             mock.patch.object(flow_feishu, "_get_record", return_value=initial_rec), \
+             mock.patch.object(flow_feishu, "_get_record", side_effect=lambda _c, _d: dict(state_rec)), \
              mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_run_lark), \
              mock.patch("sys.stdout"):
             # Repo-a clears its own exec blocker and updates verified_sha without touching repo-b or release blocker
@@ -112,6 +124,7 @@ class TestFlowFeishuPartialMerge(unittest.TestCase):
         legacy_rec = {
             "record_id": "rec_legacy_1",
             "deliverable_id": "req-101",
+            "status": "DELIVERING",
             "targets": "repo-a@feat/101 (feature=111aaaa, verified=-, deploy=-)",
             "blocker": "env down\n[BLOCKED] test-env gateway 502\n[上线阻塞] SQL pending",
             "提测日期": None,
@@ -121,11 +134,13 @@ class TestFlowFeishuPartialMerge(unittest.TestCase):
         def fake_run_lark(args: list[str], retry_1254291: bool = True) -> dict:
             if "+record-batch-update" in args:
                 payload = json.loads(args[args.index("--json") + 1])
-                captured.append(payload["update_records"]["rec_legacy_1"])
+                patch = payload["update_records"]["rec_legacy_1"]
+                captured.append(patch)
+                _apply_fake_patch(legacy_rec, patch)
             return {"ok": True, "data": {}}
 
         with mock.patch.object(flow_feishu, "_load_config", return_value={"base_token": "b", "table_id": "t"}), \
-             mock.patch.object(flow_feishu, "_get_record", return_value=legacy_rec), \
+             mock.patch.object(flow_feishu, "_get_record", side_effect=lambda _c, _d: dict(legacy_rec)), \
              mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_run_lark), \
              mock.patch("sys.stdout"):
             ns = argparse.Namespace(
@@ -148,6 +163,124 @@ class TestFlowFeishuPartialMerge(unittest.TestCase):
             self.assertEqual(flow_feishu.cmd_patch(ns), 0)
 
         self.assertEqual(captured[0]["blocker"], "[上线阻塞] SQL pending")
+
+    def test_cmd_patch_concurrent_multi_repo_and_1254291_refresh_on_retry(self) -> None:
+        """Concurrent multi-repo updates and 1254291 conflicts must re-read & merge without losing sibling SHA/blocker."""
+        import threading
+
+        state_rec = {
+            "record_id": "rec_conc_1",
+            "deliverable_id": "req-conc-1",
+            "status": "DELIVERING",
+            "targets": "repo-a@feat/c (feature=aaaa111, verified=-, deploy=-)\nrepo-b@feat/c (feature=bbbb111, verified=-, deploy=-)",
+            "blocker": None,
+            "提测日期": None,
+        }
+        calls = {"a_conflict_once": True}
+
+        def make_ns(repo: str, **overrides) -> argparse.Namespace:
+            base = dict(
+                deliverable_id="req-conc-1",
+                status=None, impl_ref=None, targets=None, repo=repo,
+                branch=None, feature_sha=None, verified_sha=None, deploy_sha=None,
+                set_test_date=None, set_release_date=None,
+                blocker_exec=None, clear_exec_blocker=False,
+                add_release_blocker=None, clear_release_blocker=False,
+                allow_reopen=False,
+            )
+            base.update(overrides)
+            return argparse.Namespace(**base)
+
+        def fake_run_lark(args: list[str], retry_1254291: bool = True) -> dict:
+            if "+record-batch-update" in args:
+                payload = json.loads(args[args.index("--json") + 1])
+                patch = payload["update_records"]["rec_conc_1"]
+                # Simulate transient 1254291 on first write while remote repo-b landed concurrently
+                if calls["a_conflict_once"] and "aaaa222" in (patch.get("targets") or ""):
+                    calls["a_conflict_once"] = False
+                    state_rec["targets"] = (
+                        "repo-a@feat/c (feature=aaaa111, verified=-, deploy=-)\n"
+                        "repo-b@feat/c (feature=bbbb222, verified=-, deploy=-)"
+                    )
+                    state_rec["blocker"] = "[上线阻塞][repo-b] SQL migration pending"
+                    raise RuntimeError("lark-cli error: {\"code\": 1254291}")
+                _apply_fake_patch(state_rec, patch)
+            return {"ok": True, "data": {}}
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict("os.environ", {"FLOW_LOCK_DIR": tmp}, clear=False), \
+             mock.patch.object(flow_feishu, "_load_config", return_value={"base_token": "b", "table_id": "t"}), \
+             mock.patch.object(flow_feishu, "_get_record", side_effect=lambda _c, _d: dict(state_rec)), \
+             mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_run_lark), \
+             mock.patch("sys.stdout"):
+            # 1) Conflict on 1254291 re-reads fresh remote row containing repo-b's new SHA & release blocker
+            rc = flow_feishu.cmd_patch(make_ns("repo-a", feature_sha="aaaa222"))
+            self.assertEqual(rc, 0)
+            self.assertIn("feature=aaaa222", state_rec["targets"])
+            self.assertIn("feature=bbbb222", state_rec["targets"])
+            self.assertIn("[上线阻塞][repo-b] SQL migration pending", state_rec["blocker"])
+
+            # 2) Two concurrent local threads patching repo-a and repo-b serialize via flock
+            errors: list[Exception] = []
+
+            def worker(ns: argparse.Namespace) -> None:
+                try:
+                    flow_feishu.cmd_patch(ns)
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker, args=(make_ns("repo-a", verified_sha="aaaa222"),))
+            t2 = threading.Thread(target=worker, args=(make_ns("repo-b", verified_sha="bbbb222", add_release_blocker="Nacos key"),))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            self.assertEqual(errors, [])
+            self.assertIn("repo-a@feat/c (feature=aaaa222, verified=aaaa222, deploy=-)", state_rec["targets"])
+            self.assertIn("repo-b@feat/c (feature=bbbb222, verified=bbbb222, deploy=-)", state_rec["targets"])
+            self.assertIn("[上线阻塞][repo-b] Nacos key", state_rec["blocker"])
+
+    def test_cmd_patch_forbids_terminal_status_downgrade_unless_allow_reopen(self) -> None:
+        for term_status in ("CLOSED", "CANCELLED", "RELEASED"):
+            with self.subTest(terminal=term_status):
+                state_rec = {
+                    "record_id": "rec_term",
+                    "deliverable_id": "req-term",
+                    "status": term_status,
+                    "targets": None,
+                    "blocker": None,
+                    "提测日期": None,
+                }
+                writes: list[dict] = []
+
+                def fake_lark(args: list[str], retry_1254291: bool = True) -> dict:
+                    if "+record-batch-update" in args:
+                        payload = json.loads(args[args.index("--json") + 1])
+                        patch = payload["update_records"]["rec_term"]
+                        writes.append(patch)
+                        _apply_fake_patch(state_rec, patch)
+                    return {"ok": True, "data": {}}
+
+                ns = argparse.Namespace(
+                    deliverable_id="req-term", status="DELIVERING", impl_ref=None, targets=None,
+                    repo=None, branch=None, feature_sha=None, verified_sha=None, deploy_sha=None,
+                    set_test_date=None, set_release_date=None,
+                    blocker_exec=None, clear_exec_blocker=False,
+                    add_release_blocker=None, clear_release_blocker=False,
+                    allow_reopen=False,
+                )
+                with mock.patch.object(flow_feishu, "_load_config", return_value={"base_token": "b", "table_id": "t"}), \
+                     mock.patch.object(flow_feishu, "_get_record", side_effect=lambda _c, _d: dict(state_rec)), \
+                     mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_lark), \
+                     mock.patch("sys.stdout"):
+                    with self.assertRaisesRegex(RuntimeError, "Refusing to downgrade"):
+                        flow_feishu.cmd_patch(ns)
+                    self.assertEqual(writes, [])
+
+                    # Explicit --allow-reopen succeeds
+                    ns.allow_reopen = True
+                    self.assertEqual(flow_feishu.cmd_patch(ns), 0)
+                    self.assertEqual(state_rec["status"], "DELIVERING")
 
     def test_status_reconcile_detects_local_ahead_unverified_and_rev_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -240,6 +373,69 @@ class TestCheckRelayVerifier(unittest.TestCase):
             res_ok = json.loads(proc_ok.stdout)
             self.assertFalse(res_ok["stale_continue"])
             self.assertTrue(res_ok["safe_to_trust_state"])
+
+    def test_check_relay_normalizes_shas_rejects_git_failure_and_lagging_merged_sha(self) -> None:
+        script = FLOW_SCRIPTS / "check_relay.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            repo = t / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            (repo / "f.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "c1"], check=True, capture_output=True)
+            sha1_full = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            sha1_short = sha1_full[:7]
+
+            meta = t / "meta.json"
+            state = t / "STATE.md"
+            meta.write_text(json.dumps({"exit": 0, "failure_kind": "ok"}), encoding="utf-8")
+            state.write_text(
+                f"**状态**：`CONTINUE`\n**checkpoint**：`FINAL`\n**relay_id**：`r-1`\n**已合入 SHA**：`{sha1_short}`\n",
+                encoding="utf-8",
+            )
+
+            # 1) Same commit passed as short --prev-head must NOT report head_advanced=True
+            proc_same = subprocess.run(
+                [sys.executable, str(script), "--meta", str(meta), "--state", str(state),
+                 "--relay-id", "r-1", "--repo", str(repo), "--prev-head", sha1_short],
+                capture_output=True, text=True, check=True,
+            )
+            res_same = json.loads(proc_same.stdout)
+            self.assertFalse(res_same["head_advanced"])
+            self.assertTrue(res_same["merged_sha_matches_head"])
+            self.assertTrue(res_same["requires_non_code_progress_check"])
+            self.assertTrue(res_same["safe_to_trust_state"])
+
+            # 2) New commit advances HEAD while STATE.md merged_sha still lags at sha1_short -> untrusted!
+            (repo / "f.txt").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-am", "c2"], check=True, capture_output=True)
+            proc_lag = subprocess.run(
+                [sys.executable, str(script), "--meta", str(meta), "--state", str(state),
+                 "--relay-id", "r-1", "--repo", str(repo), "--prev-head", sha1_short],
+                capture_output=True, text=True, check=True,
+            )
+            res_lag = json.loads(proc_lag.stdout)
+            self.assertTrue(res_lag["head_advanced"])
+            self.assertFalse(res_lag["merged_sha_matches_head"])
+            self.assertFalse(res_lag["safe_to_trust_state"])
+            self.assertTrue(res_lag["stale_continue"])
+            self.assertIn("merged_sha_lags_head", res_lag["trust_blockers"])
+
+            # 3) Non-git directory -> dirty_files_count must be None (NEVER 0) and safe_to_trust_state=False
+            bad_dir = t / "not-a-repo"
+            bad_dir.mkdir()
+            proc_bad = subprocess.run(
+                [sys.executable, str(script), "--meta", str(meta), "--state", str(state),
+                 "--relay-id", "r-1", "--repo", str(bad_dir)],
+                capture_output=True, text=True, check=True,
+            )
+            res_bad = json.loads(proc_bad.stdout)
+            self.assertFalse(res_bad["git_ok"])
+            self.assertIsNone(res_bad["dirty_files_count"])
+            self.assertFalse(res_bad["safe_to_trust_state"])
 
 
 class TestFlowMetricsAndAttribution(unittest.TestCase):
@@ -534,6 +730,235 @@ class TestFlowFeishuPrdAndDecisions(unittest.TestCase):
                 flow_feishu.cmd_sync_decisions(ns)
                 self.assertFalse(any("block_delete" in c[0] for c in calls))
                 self.assertTrue(any("append" in c[0] and c[0][c[0].index("--doc") + 1].endswith("ws1") for c in calls))
+
+    def test_sync_decisions_append_before_delete_and_partial_write_never_returns_ok(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dec_file = Path(tmp) / "decisions.md"
+            dec_file.write_text("- Q1: keep safe\n", encoding="utf-8")
+            ns = argparse.Namespace(
+                deliverable_id="d-2",
+                doc="https://wiki.example.test/wiki/prd2",
+                file=str(dec_file),
+                heading=None,
+                fallback_doc="https://wiki.example.test/wiki/ws2",
+            )
+
+            # Case 1: Append fails on existing PRD section -> block_delete MUST NOT be called on PRD
+            ops: list[str] = []
+
+            def fake_append_fails(args: list[str], retry_1254291: bool = True, input_text: str | None = None) -> dict:
+                target = args[args.index("--doc") + 1] if "--doc" in args else ""
+                if "+fetch" in args and "outline" in args:
+                    return {"ok": True, "data": {"document": {"content": '<outline><h2 id="h_align">需求澄清与对齐记录（d-2）</h2></outline>'}}}
+                if "+fetch" in args and "section" in args:
+                    return {"ok": True, "data": {"document": {"content": '<section><h2 id="h_align">h</h2><p id="p_old">old</p></section>'}}}
+                if "+update" in args and "append" in args:
+                    ops.append(f"append:{target}")
+                    if target.endswith("prd2"):
+                        raise RuntimeError("permission denied")
+                if "+update" in args and "block_delete" in args:
+                    ops.append(f"block_delete:{target}")
+                return {"ok": True, "data": {}}
+
+            with mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_append_fails), mock.patch("sys.stdout"):
+                flow_feishu.cmd_sync_decisions(ns)
+            self.assertNotIn("block_delete:https://wiki.example.test/wiki/prd2", ops)
+
+            # Case 2: Append succeeds on PRD, then block_delete fails -> PartialWriteError (NEVER fallback ok=True)
+            def fake_delete_fails(args: list[str], retry_1254291: bool = True, input_text: str | None = None) -> dict:
+                if "+fetch" in args and "outline" in args:
+                    return {"ok": True, "data": {"document": {"content": '<outline><h2 id="h_align">需求澄清与对齐记录（d-2）</h2></outline>'}}}
+                if "+fetch" in args and "section" in args:
+                    return {"ok": True, "data": {"document": {"content": '<section><h2 id="h_align">h</h2><p id="p_old">old</p></section>'}}}
+                if "+update" in args and "block_delete" in args:
+                    raise RuntimeError("transient network failure on delete")
+                return {"ok": True, "data": {}}
+
+            with mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_delete_fails), mock.patch("sys.stdout"):
+                with self.assertRaises(flow_feishu.PartialWriteError):
+                    flow_feishu.cmd_sync_decisions(ns)
+
+            # Case 3: Ambiguous write timeout during append -> LarkTimeoutError (NEVER fallback ok=True)
+            def fake_append_timeout(args: list[str], retry_1254291: bool = True, input_text: str | None = None) -> dict:
+                if "+fetch" in args and "outline" in args:
+                    return {"ok": True, "data": {"document": {"content": '<outline><h2 id="h_bg">背景</h2></outline>'}}}
+                if "+update" in args and "append" in args:
+                    raise flow_feishu.LarkTimeoutError("lark-cli timed out")
+                return {"ok": True, "data": {}}
+
+            with mock.patch.object(flow_feishu, "_run_lark", side_effect=fake_append_timeout), mock.patch("sys.stdout"):
+                with self.assertRaises(flow_feishu.LarkTimeoutError):
+                    flow_feishu.cmd_sync_decisions(ns)
+
+    def test_lark_timeout_and_best_effort_metrics_fail_open_quickly(self) -> None:
+        # 1) _run_lark converts subprocess.TimeoutExpired to LarkTimeoutError
+        with mock.patch.object(
+            flow_feishu.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["lark-cli"], timeout=0.1),
+        ):
+            with self.assertRaises(flow_feishu.LarkTimeoutError):
+                flow_feishu._run_lark(["base", "+record-list"], timeout=0.1)
+
+        # 2) flow_metrics.py sync --best-effort exits 0 cleanly on timeout without hanging
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "feishu.json"
+            cfg_path.write_text(json.dumps({"base_token": "b", "table_id": "t"}), encoding="utf-8")
+            with mock.patch.dict("os.environ", {"FLOW_CONFIG": str(cfg_path), "FLOW_METRICS_LARK_TIMEOUT_SEC": "0.1"}, clear=False), \
+                 mock.patch.object(
+                     flow_feishu.subprocess,
+                     "run",
+                     side_effect=subprocess.TimeoutExpired(cmd=["lark-cli"], timeout=0.1),
+                 ), \
+                 mock.patch.object(sys, "argv", ["flow_metrics.py", "sync", "req-timeout", "--stage", "TESTING", "--best-effort"]):
+                import io
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = flow_metrics.main()
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertTrue(payload["best_effort"])
+                self.assertIn("timed out", payload["warning"])
+
+
+class TestHandoffWindowIdentityAndLocking(unittest.TestCase):
+    def test_strict_project_and_deliverable_tag_matching_and_pagination(self) -> None:
+        # Build 25 conversations across 2 pages:
+        # - item 0 has the SAME title "flow-订单优化" but DIFFERENT deliverable_id tag -> MUST NOT match
+        # - item 1 has matching tags but DIFFERENT projectId -> MUST NOT match
+        # - item 24 (on page 2) has matching tags + projectId -> MUST match!
+        page1 = [
+            {
+                "id": "conv-wrong-did",
+                "projectId": "proj-1",
+                "annotations": {"title": "flow-订单优化", "tags": ["flow-deliver", "req-other"]},
+            },
+            {
+                "id": "conv-wrong-proj",
+                "projectId": "proj-2",
+                "annotations": {"title": "flow-订单优化", "tags": ["flow-deliver", "req-target"]},
+            },
+        ] + [
+            {"id": f"conv-filler-{i}", "projectId": "proj-1", "annotations": {"title": f"other-{i}", "tags": []}}
+            for i in range(18)
+        ]
+        page2 = [
+            {"id": f"conv-p2-{i}", "projectId": "proj-1", "annotations": {"title": f"p2-{i}", "tags": []}}
+            for i in range(4)
+        ] + [
+            {
+                "id": "conv-true-match",
+                "projectId": "proj-1",
+                "annotations": {"title": "flow-legacy-title", "tags": ["flow-deliver", "req-target"]},
+            },
+        ]
+
+        def fake_call(_addr: str, _token: str, method: str, payload: dict) -> dict:
+            self.assertEqual(method, "ListConversations")
+            tok = payload.get("pageToken", "")
+            if not tok:
+                return {"conversations": page1, "nextPageToken": "p2"}
+            if tok == "p2":
+                return {"conversations": page2, "nextPageToken": ""}
+            raise AssertionError(f"Unexpected pageToken: {tok}")
+
+        with mock.patch.object(handoff_window, "_call", side_effect=fake_call):
+            found = handoff_window._find_existing_conversation(
+                "127.0.0.1:9999",
+                "tok",
+                want_tags={"flow-deliver", "req-target"},
+                project_id="proj-1",
+                page_size=20,
+                max_pages=5,
+            )
+        self.assertIsNotNone(found)
+        self.assertEqual(found["id"], "conv-true-match")
+
+    def test_incomplete_pagination_refuses_to_create_window(self) -> None:
+        create_called = {"count": 0}
+
+        def fake_call(_addr: str, _token: str, method: str, payload: dict) -> dict:
+            if method == "ListConversations":
+                idx = int(payload.get("pageToken") or "0") + 1
+                return {"conversations": [], "nextPageToken": str(idx)}
+            if method == "CreateConversation":
+                create_called["count"] += 1
+                return {"conversation": {"id": "should-not-create"}}
+            raise AssertionError(method)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict("os.environ", {
+                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
+                 "ANTIGRAVITY_PROJECT_ID": "proj-1",
+                 "FLOW_HANDOFF_LOCK_DIR": tmp,
+                 "FLOW_HANDOFF_MAX_PAGES": "2",
+             }, clear=False), \
+             mock.patch.object(handoff_window, "_call", side_effect=fake_call), \
+             mock.patch.object(sys, "argv", ["handoff_window.py", "req-pag-1"]):
+            import io
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = handoff_window.main()
+            self.assertEqual(rc, 1)
+            self.assertEqual(create_called["count"], 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["reason"], "pagination_incomplete")
+
+    def test_per_deliverable_lock_serializes_concurrent_window_creation(self) -> None:
+        import threading
+        import time
+
+        created_convs: list[dict] = []
+        created_count = {"n": 0}
+
+        def fake_call(_addr: str, _token: str, method: str, payload: dict) -> dict:
+            if method == "ListConversations":
+                time.sleep(0.05)
+                return {"conversations": list(created_convs), "nextPageToken": ""}
+            if method == "CreateConversation":
+                created_count["n"] += 1
+                conv = {
+                    "id": f"conv-new-{created_count['n']}",
+                    "projectId": payload.get("projectId", ""),
+                    "annotations": {"title": payload["title"], "tags": payload["tags"]},
+                }
+                created_convs.append(conv)
+                return {"conversation": conv}
+            raise AssertionError(method)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results: list[str] = []
+
+            def run_once() -> None:
+                with handoff_window._handoff_lock("proj-1", "req-race"):
+                    m = handoff_window._find_existing_conversation(
+                        "127.0.0.1:9999", "tok",
+                        want_tags={"flow-deliver", "req-race"},
+                        project_id="proj-1",
+                    )
+                    if m is not None:
+                        results.append(f"reused:{m['id']}")
+                    else:
+                        c = handoff_window._call("127.0.0.1:9999", "tok", "CreateConversation", {
+                            "title": "flow-race",
+                            "tags": ["flow-deliver", "req-race"],
+                            "projectId": "proj-1",
+                        })["conversation"]
+                        results.append(f"created:{c['id']}")
+
+            with mock.patch.dict("os.environ", {"FLOW_HANDOFF_LOCK_DIR": tmp}, clear=False), \
+                 mock.patch.object(handoff_window, "_call", side_effect=fake_call):
+                t1 = threading.Thread(target=run_once)
+                t2 = threading.Thread(target=run_once)
+                t1.start()
+                t2.start()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+
+        self.assertEqual(created_count["n"], 1)
+        self.assertEqual(sorted(results), ["created:conv-new-1", "reused:conv-new-1"])
 
 
 if __name__ == "__main__":
