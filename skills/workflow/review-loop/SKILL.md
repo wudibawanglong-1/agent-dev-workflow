@@ -54,7 +54,7 @@ argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>
 - 默认模型：`/agy` 用 `gemini-4-neon-high`（每轮全新隔离只读 `--mode plan`），`/gpt` 用 `gpt-6.3-astra`（`--sandbox read-only`；**R1 全量初审与复杂/高危/终审默认 `--effort high`**，仅 R2+ 极窄增量复审或简单核查降为 `medium`/`low`；显式指定时按原值透传）。
 - 用 `run_agy.sh` 与 `run_gpt.sh` **并发后台拉起、等自然退出（禁轮询）**；每轮必开新会话。任一 Tier 1 分片双模型均失败（0 覆盖）直接报 `BLOCKED`，禁宣布 `PASS`；单模型失败须在报告注明实际覆盖。
 - **双审提示词约束**（落盘用 `--prompt-file` 传参）：
-  - **R1 全量初审**：直传本片 diff 路径 + `file-map.md`（多片时）+ 可选一手源路径（`--spec` / `common.md` / `req.md` / `baseline.md` / `pre-impl-hazards.md` / `contract-brief.md`）+ `<out_dir>/blast-radius.md`（存在时，**只传路径不内联**，按需直读原文与源码）；首行输出 `VERDICT: FINDINGS | LGTM`，正文自由展开实证发现（`[P0|P1] file:line — 标题`、触发链路与最小修法，低价值 P2 省略）；无实质问题回 `VERDICT: LGTM` 并附已核验不变量与源码锚点（禁无证据纯 `LGTM`）。
+  - **R1 全量初审**：直传本片 diff 路径 + `file-map.md`（多片时）+ 可选一手源路径（`--spec` / `common.md` / `req.md` / `baseline.md` / `pre-impl-hazards.md` / `contract-brief.md`，**只传路径不内联**，按需直读原文与源码）+ `<out_dir>/blast-radius.md`（**存在时必核查 Diff 是否破坏所列外部依赖假设**）；首行输出 `VERDICT: FINDINGS | LGTM`，正文自由展开实证发现（`[P0|P1] file:line — 标题`、触发链路与最小修法，低价值 P2 省略）；无实质问题回 `VERDICT: LGTM` 并附已核验不变量与源码锚点（禁无证据纯 `LGTM`）。
   - **R2+ 增量复审**：**仅传 `r<N-1>-delta.diff` + `<out_dir>/ledger.md`**（触及外部契约附 `blast-radius.md`/一手源路径）；沿用首行 `VERDICT` + 轻量化实证格式，只查 ① 上轮 `FIXED` 是否到位；② 是否引入新 `P0`/真 `P1`；禁重提 `WONT_FIX`/`ASK_HUMAN` 或发散 `P2`。
 - 回收统一 `--save-result <out_dir>/r<N>-{agy,gpt}.md` 原子落盘，不在主控回复贴全文。
 

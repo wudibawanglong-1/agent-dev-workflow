@@ -19,9 +19,9 @@ metadata:
 | **`intake`（按需）** | Swarm 干净 worker（`gemini-4-neon-high`）/ 子 Agent | 长 PRD/多文档摸底落 `prd-digest.md`（保留删除线与变更口径），回 ≤15 行速览，**用完即 `kill`** |
 | **`researcher`** | `/gpt`（直调 `run_gpt.sh`） | Phase 0 现状/量级摸底 + Phase 2→3 定向排雷 + 随叫随派；`--save-result` 直落 `baseline.md` / `pre-impl-hazards.md` |
 | **`griller-gpt`** | `/gpt`（独立只读） | Phase 1 触发 `grilling` 后并行建设计树挖资金/状态/并发/存量盲区（`--save-result` 落 `grill-gpt.md`），随拍板 `--resume` |
-| **`designer-neon` / `designer-carbon` / `designer-gpt`** | 3 路异构并行：`gemini-4-neon-high` ∥ `gemini-4-carbon-high`（Swarm 短命 worker；无则 `/agy --mode plan`）∥ `/gpt`（`run_gpt.sh --sandbox read-only --effort high`） | Phase 2 **同目标异构方案切磋**：共享同一第一性原理目标（不绑僵化人设），R1 独立盲出 + R2 挑战致命假设与否决过度设计（`/gpt` 用 `--save-result` 落盘）；**锁定即 `kill`，禁复用进 Phase 3/4** |
+| **`designer-neon` / `designer-carbon` / `designer-gpt`** | 3 路异构并行：`gemini-4-neon-high`（无 Swarm 走 `/agy --mode plan`）∥ `gemini-4-carbon-high`（无 Swarm 走 `/agy --model gemini-4-carbon-high --mode plan`）∥ `/gpt`（`run_gpt.sh --sandbox read-only --effort high`） | Phase 2 **同目标异构方案切磋**：共享同一第一性原理目标（不绑僵化人设），R1 独立盲出 + R2 挑战致命假设与否决过度设计（`/gpt` 用 `--save-result` 落盘）；**锁定即 `kill`，禁复用进 Phase 3/4** |
 | **`impl-writer`** | Swarm **干净新开（禁 `fork`）** | Phase 3 直读冻结总线与一手源路径落 5 块纯契约 `impl.md`、自查、写飞书回读（跳过内置复核）；Phase 4 改稿（大改/熔断换干净实例），结项 `kill` |
-| **`reviewer-gpt` + `reviewer-agy`** | `/gpt` 干净新开（R1/契约改动 R2 默认 `--effort high`，纯文案复核可用 `medium`/`low`）+ Swarm 干净新开（`gemini-4-carbon-high`，**禁 `fork`**；无 Swarm 走 `/agy --mode plan`） | Phase 4 **干净异构双审**：直读冻结总线与一手源，审外部契约、DB/索引、并发/事务不变量与依赖装配（详报存 `review-*.md`），结项 `kill` |
+| **`reviewer-gpt` + `reviewer-agy`** | `/gpt` 干净新开（R1/契约改动 R2 默认 `--effort high`，纯文案复核可用 `medium`/`low`）+ Swarm 干净新开（`gemini-4-carbon-high`，**禁 `fork`**；无 Swarm 走 `/agy --model gemini-4-carbon-high --mode plan`） | Phase 4 **干净异构双审**：直读冻结总线与一手源，审外部契约、DB/索引、并发/事务不变量与依赖装配（详报存 `review-*.md`），结项 `kill` |
 | **`spec-writer`** | Swarm 干净新开（`gemini-4-neon-high`，**禁 `fork`**）/ 子 Agent | Phase 5 按封板 SSOT（记 `revision_id`）生成评审稿，交付后 `waiting` 供重渲，结项 `kill` |
 
 > **四条硬红线**：
