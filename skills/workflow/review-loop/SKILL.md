@@ -2,7 +2,7 @@
 name: review-loop
 description: >-
   Main-controller orchestrated 1-5 round dual-model code review loop: each round
-  spawns fresh independent read-only `/agy` (Gemini 4 Carbon High) and `/gpt`
+  spawns fresh independent read-only `/agy` (Gemini 4 Neon High) and `/gpt`
   (Codex gpt-6.3-astra medium) reviewers to avoid context pollution, with large-diff
   risk stratification (Tier 1 core vs Tier 2 boilerplate, tests & R100 renames skipped
   by default) and `/flow` headless delivery compatibility. Use whenever the user asks
@@ -42,7 +42,7 @@ argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>
 
 ### R1 大 Diff 分层漏斗（`is_large_diff == true`）
 
-1. **Tier 1 / Tier 2 分层**（涉外部契约/序列化/状态枚举须人工提级为 Tier 1）：`tier1_chunks` 走 `agy`（`gemini-4-carbon-high`）∥ `gpt` 双审精审；`tier2_chunks`（纯 DTO/VO/Entity/Enum/Converter）仅派 1 次单模型轻审（`gemini-4-neon-high`）快扫硬规范。
+1. **Tier 1 / Tier 2 分层**（涉外部契约/序列化/状态枚举须人工提级为 Tier 1）：`tier1_chunks` 走 `agy`（`gemini-4-neon-high`）∥ `gpt` 双审精审；`tier2_chunks`（纯 DTO/VO/Entity/Enum/Converter）仅派 1 次单模型轻审（`gemini-4-neon-high`）快扫硬规范。
 2. **跨片契约**：已有 `--spec` 直接引用章节，不另造 `contract-brief.md`；仅无 `--spec` 或跨片新增契约差异时补精简 `<out_dir>/contract-brief.md`。
 3. **分波次推进**：按依赖顺序（契约/数据/消费 → 核心编排）分波次回收并去重写入 `ledger.md`，防主控窗口撑爆。
 
@@ -50,7 +50,7 @@ argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>
 
 #### Step 1：并行拉起全新只读双审（`agy` ∥ `gpt`）
 
-- 默认模型：核心双审 `/agy` 用 `gemini-4-carbon-high`（`--mode plan`；`tier2` 轻审与 Fixer 用 `gemini-4-neon-high` 保写审异构），`/gpt` 用 `gpt-6.3-astra` `medium`（`--sandbox read-only`）。
+- 默认模型：`/agy` 用 `gemini-4-neon-high`（每轮全新隔离只读 `--mode plan`），`/gpt` 用 `gpt-6.3-astra` `medium`（`--sandbox read-only`；显式指定模型/档位时按规范透传）。
 - 用 `run_agy.sh` 与 `run_gpt.sh` **并发后台拉起、等自然退出（禁轮询）**；每轮必开新会话。任一 Tier 1 分片双模型均失败（0 覆盖）直接报 `BLOCKED`，禁宣布 `PASS`；单模型失败须在报告注明实际覆盖。
 - **双审提示词约束**（落盘用 `--prompt-file` 传参）：
   - **R1 全量初审**：传本片 diff 路径 + `file-map.md`（多片时）+ 可选 `--spec` / `contract-brief.md` + `<out_dir>/blast-radius.md`（存在时，**只传路径不内联**，要求核查 Diff 是否破坏外部依赖假设）；只读查源码核实后输出 `[ID][P0|P1|P2][类别][概率][预估行数] 文件:行号 — 标题`、触发路径与最小修复；无实质问题回 `LGTM` 并附已核验关键不变量与源码锚点（禁无证据纯 `LGTM`，禁凑 `P2`）。

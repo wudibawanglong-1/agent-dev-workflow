@@ -248,8 +248,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--agy-review-model",
-        default="gemini-4-carbon-high",
-        help="agy 只读 Reviewer 使用的 Gemini 模型 ID（默认 gemini-4-carbon-high，写审异构）",
+        default="gemini-4-neon-high",
+        help="agy 只读 Reviewer 使用的 Gemini 模型 ID（默认 gemini-4-neon-high，可按需覆盖）",
     )
     parser.add_argument(
         "--agy-model",

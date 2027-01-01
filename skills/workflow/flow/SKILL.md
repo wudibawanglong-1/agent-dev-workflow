@@ -51,7 +51,7 @@ metadata:
 
 ### 2.2 串行多 AGY 自适应接力交付（极薄外层主控）
 
-适配器优先取 `feishu.json` `adapters`，缺省回退本地快捷路由。`/flow deliver` 充当极薄外层控制器（拉起子会话统一带 `FLOW_DELIVERABLE_ID=<deliverable_id>` 无感归集进程树遥测），自适应拆批与安全边界换窗交 `orchestrator` 决策（清晰任务单窗跑完；仅在安全边界换窗时串行拉起新 `run_agy.sh --mode accept-edits`，见 `references/delivery-contract.md`）：
+适配器优先取 `feishu.json` `adapters`，缺省回退本地快捷路由。`/flow deliver` 充当极薄外层控制器（拉起子会话统一带 `FLOW_DELIVERABLE_ID=<deliverable_id>` 无感归集进程树遥测），自适应拆批与安全边界换窗交 `orchestrator` 决策（编码接力棒默认用 `run_agy.sh --model gemini-4-carbon-high --mode accept-edits` 做强主控、其下 `coder`/`fixer` 保持默认 `gemini-4-neon-high`；清晰任务单窗跑完，仅在安全边界换窗时串行拉新窗，见 `references/delivery-contract.md`）：
 
 1. **分支与基线就绪**：确保干净特性分支/worktree 就绪，核验仓库、分支、`impl_ref` 与 Git 祖先关系，用 `flow_feishu.py patch <deliverable_id> --repo <repo> --branch <branch> --feature-sha <sha>` 按仓局部合并 `targets`（区分 `feature`/`verified`/`deploy` 三 SHA，免手拼整列互踩）。**不把 `baseline.md` 全卷复制进 `<orch_dir>`**（仅冻结 `impl.md`；`baseline.md` 与 `pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索，缺失时按需重核不重跑设计）。
 2. **编码接力循环（`orchestrator` 自适应换窗）**：显式传 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md`（**阻塞编码未决项 == 0** 且范围清晰时免 Plan 确认）及恢复理由/拍板（**由 `orchestrator` 独占更新 `STATE.md`**，外层不直写检查点）。**`/flow` 托管时，通知 `orchestrator` 保留全量构测、整 diff 终审决策权留给收尾交付**。恢复时区分 `STATE.md` 编码完成 SHA 与 `feature_sha`：相等则短路跳过编码；前者是后者祖先时核对增量是否属已确认收尾变更，禁盲目重跑编码。每次 `run_agy.sh` 返回后**严格按序路由**：
