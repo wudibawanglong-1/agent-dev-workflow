@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Unified Antigravity CLI (agy) delegation wrapper.
 # Features:
-# - Uses --output-format json to extract conversation_id, clean response text, and usage stats.
+# - Uses --output-format stream-json to extract conversation_id (even on mid-run timeout), response text, and usage stats.
+# - Guards against multi-hour silent hangs with a process-group idle watchdog (default AGY_IDLE_TIMEOUT=45m).
 # - Supports --conversation <id> for hot-session reuse (rejects mixing with new --worktree).
 # - Auto-skips Java Quality Hook in plan mode; cleanly unsets inherited hook env vars.
 # - Supports --worktree <name> for zero-friction ephemeral git worktree isolation (Option 3.B).
@@ -20,6 +21,7 @@ cwd_dir="$(pwd)"
 out_dir=""
 prompt_file=""
 timeout_val=""
+idle_timeout_val="${AGY_IDLE_TIMEOUT:-45m}"
 skip_hook="auto"
 hook_files=""
 hook_files_file=""
@@ -41,7 +43,8 @@ Options:
   --out-dir <dir>           Output artifact directory (default: mktemp in TMPDIR)
   --save-result <path>      Atomically copy result.txt to <path> only on exit=0 and non-empty output
   --prompt-file <path>      File containing delegation prompt
-  --timeout <duration>      Optional --print-timeout value (default: none; e.g. 20m)
+  --timeout <duration>      Optional --print-timeout wall-clock limit (default: none; e.g. 20m)
+  --idle-timeout <duration> Idle watchdog limit when no stream-json/stderr activity occurs (default: ${AGY_IDLE_TIMEOUT:-45m}; pass 0/none to disable)
   --skip-java-hook          Disable Java Quality Hook for this run (default on in plan mode)
   --enable-java-hook        Force-enable Java Quality Hook for this run
   --hook-files <paths>      Comma/colon-separated Java files or dir prefixes to scope hook checks
@@ -74,6 +77,7 @@ while [[ $# -gt 0 ]]; do
     --save-result) require_arg "$1" "$#"; save_result="$2"; shift 2 ;;
     --prompt-file) require_arg "$1" "$#"; prompt_file="$2"; shift 2 ;;
     --timeout) require_arg "$1" "$#"; timeout_val="$2"; shift 2 ;;
+    --idle-timeout) require_arg "$1" "$#"; idle_timeout_val="$2"; shift 2 ;;
     --skip-java-hook) skip_hook="1"; shift ;;
     --enable-java-hook) skip_hook="0"; shift ;;
     --hook-files) require_arg "$1" "$#"; hook_files="$2"; shift 2 ;;
@@ -213,18 +217,107 @@ env_args=(-u SKIP_JAVA_QUALITY_HOOK -u JAVA_QUALITY_HOOK_FILES -u JAVA_QUALITY_H
 [[ -n "$hook_files" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES="$hook_files")
 [[ -n "$hook_files_file" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES_FILE="$hook_files_file")
 
+parse_duration() {
+  local flag="$1" raw="$2"
+  if [[ -z "$raw" || "$raw" == "0" || "$raw" == "none" ]]; then
+    echo ""
+    return 0
+  fi
+  python3 - "$flag" "$raw" <<'PY'
+import re, sys
+flag, raw = sys.argv[1], sys.argv[2].strip().lower()
+m = re.fullmatch(r"(\d+(?:\.\d+)?)(s|m|h)?", raw)
+if not m:
+    sys.stderr.write(f"Invalid {flag} duration: {raw}\n")
+    sys.exit(2)
+val = float(m.group(1))
+unit = m.group(2) or "s"
+mult = {"s": 1.0, "m": 60.0, "h": 3600.0}[unit]
+sec = val * mult
+print("" if sec <= 0 else sec)
+PY
+}
+
+timeout_sec="$(parse_duration --timeout "$timeout_val")"
+idle_timeout_sec="$(parse_duration --idle-timeout "$idle_timeout_val")"
+
+cmd=(agy --model "$model" --mode "$mode" --output-format stream-json)
+[[ "${#extra_args[@]}" -gt 0 ]] && cmd+=("${extra_args[@]}")
+cmd+=(--print "$effective_prompt")
+
 rc=0
 start_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
-(
-  cd "$run_cwd" || exit 2
-  env ${env_args[@]+"${env_args[@]}"} agy \
-    --model "$model" \
-    --mode "$mode" \
-    --output-format json \
-    ${extra_args[@]+"${extra_args[@]}"} \
-    --print "$effective_prompt" \
-    >"$out_dir/raw.json" 2>"$out_dir/stderr.log"
-) || rc=$?
+if [[ -n "$timeout_sec" || -n "$idle_timeout_sec" ]]; then
+  python3 - "$run_cwd" "${timeout_sec:-0}" "${idle_timeout_sec:-0}" "$out_dir/raw.json" "$out_dir/stderr.log" env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" <<'PY' || rc=$?
+import os, signal, subprocess, sys, time
+
+cwd = sys.argv[1]
+wall_limit = float(sys.argv[2])
+# Give agy --print-timeout a 15s grace window to exit cleanly with its own JSON before hard-killing.
+hard_wall_limit = (wall_limit + 15.0) if wall_limit > 0 else 0.0
+idle_limit = float(sys.argv[3])
+stdout_p, stderr_p = sys.argv[4], sys.argv[5]
+argv = sys.argv[6:]
+
+def total_output_bytes():
+    total = 0
+    for p in (stdout_p, stderr_p):
+        try:
+            total += os.path.getsize(p)
+        except OSError:
+            pass
+    return total
+
+def terminate_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+timed_out_msg = ""
+with open(stdout_p, "wb") as fout, open(stderr_p, "wb") as ferr:
+    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=fout, stderr=ferr, start_new_session=True)
+    started = time.monotonic()
+    last_activity = started
+    last_bytes = 0
+    while True:
+        code = proc.poll()
+        if code is not None:
+            sys.exit(code)
+        now = time.monotonic()
+        cur_bytes = total_output_bytes()
+        if cur_bytes != last_bytes:
+            last_bytes = cur_bytes
+            last_activity = now
+        if hard_wall_limit > 0 and (now - started) >= hard_wall_limit:
+            terminate_group(proc)
+            timed_out_msg = f"\nrun_agy.sh: command wall timed out after {wall_limit:g}s\n"
+            break
+        if idle_limit > 0 and (now - last_activity) >= idle_limit:
+            terminate_group(proc)
+            timed_out_msg = f"\nrun_agy.sh: command idle timed out after {idle_limit:g}s (no stream-json/stderr growth)\n"
+            break
+        time.sleep(min(2.0, idle_limit / 4.0 if idle_limit > 0 else 2.0))
+if timed_out_msg:
+    with open(stderr_p, "ab") as ferr_append:
+        ferr_append.write(timed_out_msg.encode("utf-8"))
+    sys.exit(124)
+PY
+else
+  (
+    cd "$run_cwd" || exit 2
+    env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" \
+      >"$out_dir/raw.json" 2>"$out_dir/stderr.log"
+  ) || rc=$?
+fi
 end_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
 
 python3 - "$out_dir" "$rc" "$model" "$mode" "$run_cwd" "$worktree_dir" "$worktree_branch" "$worktree_base_sha" "$skip_hook" "$start_ts" "$end_ts" "$conversation_id" <<'PY'
@@ -254,22 +347,46 @@ stderr_path = out_dir / "stderr.log"
 stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
 
 data = None
+init_conv_id = ""
+last_step_summary = ""
 stripped = raw_text.strip()
 if stripped:
+    # Support both stream-json NDJSON (init / step_update / result) and legacy single JSON.
     try:
-        data = json.loads(stripped)
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            data = parsed.get("result") if parsed.get("event") == "result" and isinstance(parsed.get("result"), dict) else parsed
     except json.JSONDecodeError:
-        for line in reversed(stripped.splitlines()):
+        for line in stripped.splitlines():
             line = line.strip()
-            if line.startswith("{") and line.endswith("}"):
-                try:
-                    data = json.loads(line)
-                    break
-                except json.JSONDecodeError:
-                    continue
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ev = obj.get("event")
+            if ev == "init" and obj.get("conversation_id"):
+                init_conv_id = obj.get("conversation_id")
+            elif ev == "step_update" and isinstance(obj.get("step_update"), dict):
+                su = obj["step_update"]
+                if not init_conv_id and su.get("conversation_id"):
+                    init_conv_id = su.get("conversation_id")
+                s_idx = su.get("step_index")
+                s_type = su.get("step_type") or ""
+                s_tool = su.get("tool_name") or ""
+                s_state = su.get("state") or ""
+                label = f"{s_type}:{s_tool}" if s_tool else s_type
+                last_step_summary = f"step {s_idx} ({label} {s_state})".strip()
+            elif ev == "result" and isinstance(obj.get("result"), dict):
+                data = obj["result"]
+            elif "response" in obj or "conversation_id" in obj:
+                data = obj
 
 if isinstance(data, dict):
-    conv_id = data.get("conversation_id") or input_conv_id
+    conv_id = data.get("conversation_id") or init_conv_id or input_conv_id
     status = data.get("status") or ("OK" if rc == 0 else "ERROR")
     response = data.get("response") or ""
     error_msg = data.get("error") or ""
@@ -278,9 +395,9 @@ if isinstance(data, dict):
     finished_reason = data.get("finished_reason") or ""
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
 else:
-    conv_id = input_conv_id
+    conv_id = init_conv_id or input_conv_id
     status = "OK" if rc == 0 else "ERROR"
-    response = raw_text
+    response = "" if init_conv_id else raw_text
     error_msg = ""
     cumulative_duration = ""
     num_turns = ""
@@ -295,6 +412,8 @@ if total_tokens is None and (usage.get("input_tokens") is not None or usage.get(
 if not error_msg and rc != 0:
     err_lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
     error_msg = err_lines[-1] if err_lines else ""
+    if last_step_summary and rc == 124:
+        error_msg = f"{error_msg} [last_step: {last_step_summary}]".strip()
 
 def classify_failure(exit_code, st, err_text, stderr_str, fin_reason):
     if exit_code == 0 and str(st).upper() not in ("ERROR", "FAILED", "TIMEOUT"):
@@ -330,6 +449,7 @@ meta = {
     "cumulative_duration_seconds": cumulative_duration,
     "num_turns": num_turns,
     "finished_reason": finished_reason,
+    "last_step": last_step_summary,
     "usage": usage,
     "error": error_msg,
     "deliverable_id": os.environ.get("FLOW_DELIVERABLE_ID", "").strip() or None,

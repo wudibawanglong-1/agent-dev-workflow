@@ -96,9 +96,9 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 
 | 子命令 | 契约要求 |
 |---|---|
-| `submit` | 白名单校验目标服务/任务；硬锁定目标分支为 `test`；负责合入 `test` 或校验 `verified_code_sha` 已是 `deploy_sha`（`test` 提交）祖先；硬拒绝任何 `prod` 变更请求 |
+| `submit` | 白名单校验目标服务/任务；硬锁定目标分支为 `test`（**严禁直接构建个人特性分支，且严禁将 `test` 反向合回特性分支**）；负责合入 `test` 或校验 `verified_code_sha` 已是 `deploy_sha`（`test` 提交）祖先；硬拒绝任何 `prod` 变更请求 |
 | `status` | 查询并返回当前部署/流水线状态（仅作过程观测，不作为发布完成凭证） |
-| `verify-rollout` | **唯一部署验证判据**：`verified_code_sha` 为 `deploy_sha` 祖先 **且** 实时运行镜像通过可追溯构建记录对齐 `deploy_sha`（仅构建日期不足以证明版本身份） **且** 当前交付业务内容与 `verified_code_sha` 一致（允许人工合入/部署后借此证据闭环） |
+| `verify-rollout` | **唯一部署与 L2 放行判据**：须同时满足 ① `verified_code_sha` 为 `deploy_sha` 祖先且交付内容一致；② 实时运行镜像具备关联 `deploy_sha` 的可追溯构建证据且在线 Pod 全部 Ready、单版本无混跑（单凭构建日期或分支 HEAD 位置不足以放行，允许人工合入/部署后借此证据闭环）；③ 最新 `matrix-report --require-pass` 全过且 `UNKNOWN == 0`、对照非易失 `matrix.baseline.md` 无降级/删行 |
 
 > **可选 L1 未映射用例缺口补齐**：在 `$gen-test-case` 生成 `matrix.md` 并完成首轮 L1 集成测试后、调用 `matrix_report_cmd` 门禁前，若 `matrix.md` 仍存在未映射到测试方法或证据的 L1 范围 `TC-*` 行，可追加一次定向补齐（补充/绑定对应 L1 自动化测试，或显式注明 `BLOCKED`/`SKIPPED` 客观原因），避免因漏映射导致 `UNKNOWN > 0`；**若补齐修改或新增了测试代码，必须重跑构测并 commit/push，同时刷新 `feature_sha` 后再执行 `deploy_test` / `verify-rollout`**。
 

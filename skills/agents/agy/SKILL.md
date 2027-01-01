@@ -18,7 +18,7 @@ argument-hint: "[--model <模型ID或简称>] [--conversation <会话ID>] [交�
 
 ## 调用（统一走 `run_agy.sh`）
 
-`~/.agents/skills/agy/scripts/run_agy.sh` 默认启用 `--output-format json`，自动解析并输出 `conversation_id`、`status`、`duration_seconds`、`num_turns`、token 用量与 `result_file`，避免冷启动丢会话 ID。
+`~/.agents/skills/agy/scripts/run_agy.sh` 默认启用 `--output-format stream-json` 与进程组空闲熔断（默认 `AGY_IDLE_TIMEOUT=45m`，可用 `--idle-timeout` 覆盖），自动解析并输出 `conversation_id`、`status`、`duration_seconds`、`num_turns`、token 用量与 `result_file`（即使中途超时也保留 `conversation_id` 与最后活跃步骤）。
 
 ```bash
 ~/.agents/skills/agy/scripts/run_agy.sh \
@@ -49,7 +49,7 @@ DELEGATION_PROMPT
 5. **其他规则**：
    - 用带引号的 heredoc（`<<'DELEGATION_PROMPT'`）传交接指令，避免 shell 展开。
    - 不要加 `--disable-slash-commands`（会导致 `--mode plan` 只读保护失效）。
-   - 仅在任务有明确时限时加 `--timeout <时长>`（默认不设超时，避免误杀大任务）；脚本自动输出 `total_tokens` 与 `failure_kind=ok|quota|network|timeout|error` 供主控决策熔断或接力。
+   - 默认内置 45 分钟空闲卡死熔断（`--idle-timeout <时长>` 或 `0`/`none` 关闭），仅在有明确总时限时追加 `--timeout <时长>`；脚本自动输出 `total_tokens` 与 `failure_kind=ok|quota|network|timeout|error` 供主控决策熔断或接力。
 
 ## 等待与回收
 
