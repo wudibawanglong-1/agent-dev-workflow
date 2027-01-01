@@ -4,15 +4,15 @@ description: 用户要求调用 Codex CLI（codex）、GPT 或 OpenAI 模型，�
 argument-hint: "[--model <模型ID>] [--effort <推理深度>] [--resume <会话ID>] [交给目标模型的任务]"
 ---
 
-读取用户本轮请求与当前会话讨论，整理交接指令后调用 `~/.agents/skills/gpt/scripts/run_gpt.sh` 执行委派。交接应包含目标、背景、已确认决策、待确认项、工作目录、操作范围与交付要求；保留关键路径与细节，省略无关聊天与凭据。
+读取用户本轮请求与当前会话讨论，整理交接指令后调用 `~/.agents/skills/gpt/scripts/run_gpt.sh` 执行委派。交接应包含目标、背景、已确认决策、待确认项、工作目录、操作范围与交付要求；**直接传递一手源文档/基线/排雷路径供按需直读（不做有损二手转述）**，省略无关聊天与凭据。
 
 Codex 会自动加载 `~/.codex/AGENTS.md` 与项目 `AGENTS.md`，交接指令不要复制通用规则原文，只写本次任务特有约束与新确认决策。
 
 ## 模型选择
 
-- 默认模型：`gpt-6.3-astra`，默认推理深度：`medium`（`low` / `medium` / `high` / `xhigh`）。
+- 默认模型：`gpt-6.3-astra`，常规任务默认 `medium`（`low` / `medium` / `high` / `xhigh`）；**架构设计、复杂方案评审、核心/终审 Code Review 默认 `--effort high`**，已知脚本、冒烟、简单追问或极窄增量复核用 `low` / `medium`（高风险并发/资金问题复审不因 R2+ 降档）。
 - 显式指定模型或推理深度时按原值透传，不确定可用时绝不猜测改写，报错如实反馈，不静默回退默认模型。
-- 简称映射：“gpt 6.3”/“6.3” → `gpt-6.3-astra`；`mid` → `medium`；已知脚本、冒烟或简单追问默认 `--effort low`（高风险并发/资金问题复审不因 R2+ 降档）。
+- 简称映射：“gpt 6.3”/“6.3” → `gpt-6.3-astra`；`mid` → `medium`。
 - 返回结果时注明实际模型 ID、推理深度与 `session_id`。
 
 ## 调用（统一走 `run_gpt.sh`）
@@ -35,7 +35,7 @@ DELEGATION_PROMPT
    - **纯静态代码审查**强制传 `--sandbox read-only`（脚本自动注入 `SKIP_JAVA_QUALITY_HOOK=1`；可传 `--save-result <路径>` 由脚本原子落盘）。
    - 凡**只读 L1 验证、L2 环境验证、线上排查、测试用例生成、上线文档核查或非 Java 脚本**，即使因需联网/工具使用 `danger-full-access` 或 `workspace-write`，也**必须显式传 `--skip-java-hook`**，防止 Stop Hook 扫描无关改动并覆盖 `result.txt`。
    - 仅当本轮实际编改 Java 代码/单测时保留 Hook，共享工作区配合 `--hook-files`（或用 `--worktree` 隔离，worktree 内不提前 `git commit`）。
-2. **双输出协议**：可写沙箱的审查/验收/排查任务要求 Codex 将完整报告写入指定绝对路径，`result.txt` 仅留 10～15 行摘要（通过数、P0/P1/P2 计数、报告路径）；`--sandbox read-only` 时严禁要求 Codex 自行写盘，直接传 `--save-result <目标路径>`（仅 `exit=0` 且非空时原子写入并回显 `saved_result=`）。Code Review 必读真实 `git diff` 与源码，不依赖转述。
+2. **双输出协议**：可写沙箱的审查/验收/排查任务要求 Codex 将完整报告与日志写入指定绝对路径，`result.txt` 仅留精炼执行摘要（结论、关键风险/阻塞项、P0/P1/P2 计数与产物路径，禁贴大段全文）；`--sandbox read-only` 时严禁要求 Codex 自行写盘，直接传 `--save-result <目标路径>`（仅 `exit=0` 且非空时原子写入并回显 `saved_result=`）。Code Review 必读真实 `git diff` 与源码，不依赖转述。
 3. **热会话续接与隔离**：同任务增量追问/复审传 `--resume <session_id>`（禁与 `--worktree` 混用，且**严禁复用编码会话充当独立验收审官**）；验收独立 worktree 直接传 `--cwd "$worktree_dir"`。非 Git 目录自动补 `--skip-git-repo-check`。
 
 ## 快捷路由与委派契约

@@ -44,7 +44,7 @@ DELEGATION_PROMPT
    - 脚本会自动在临时目录创建隔离 worktree 并输出 `worktree_dir=` 与 `worktree_branch=`；后续 `/gpt` 验收直接 `--cwd "$worktree_dir"`，全部通过后用 `~/.agents/skills/orchestrator/scripts/worktree.sh land` 合回当前分支并自动清理。
 4. **长交接与精简输出（防主控上下文膨胀）**：
    - 交接内容很长时先写盘再用 `--prompt-file <绝对路径>`（脚本对 >3500B 的提示词自动改用文件路径引导，不触及命令行长度限制）；需要把只读输出直接落盘时传 `--save-result <目标路径>`（仅 `exit=0` 且非空时原子写入并回显 `saved_result=`）。
-   - 编码类任务应在交接指令末尾约束：**详细文件变更清单和说明写入指定文件（如 `$out_dir/summary.md`），最终回复控制在 20 行以内**（改动文件数、最小模块编译结果、偏离点/待决策项）。
+   - 编码类任务应在交接指令末尾约束：**详细文件变更清单、说明与日志写入指定文件（如 `$out_dir/summary.md`），向主控仅返回精炼执行摘要**（结论、改动与最小模块验证范围、关键风险/阻塞项及产物路径，禁贴大段全文或日志）。
    - 涉及 Java 编码时，允许 `/agy` 交卷前对**仅改动到的最小叶子模块**跑一次 `-Dmaven.test.skip=true compile` 消灭低级编译错，避免拖到下一轮验收返工。
 5. **其他规则**：
    - 用带引号的 heredoc（`<<'DELEGATION_PROMPT'`）传交接指令，避免 shell 展开。
