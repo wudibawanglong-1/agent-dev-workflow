@@ -5,7 +5,8 @@ Provides three subcommands (all emit compact JSON to stdout):
   - init:     resolve base/merge-base, snapshot worktree without mutating index,
               check dirty overlap under --committed-only, filter noise/tests/
               pure R100 renames, stratify large diffs into tier1 (core) and
-              tier2 (boilerplate), and emit diff file(s) + grouped file map.
+              tier2 (boilerplate), detect high-risk blast-radius triggers,
+              and emit diff file(s) + grouped file map.
   - snapshot: capture current working tree (incl. untracked) as a Git tree SHA.
   - delta:    compute exact diff between --pre and --post (or current worktree),
               write delta diff file, and verify all --expected-files were touched.
@@ -133,6 +134,67 @@ CORE_FORCE_KEYWORDS = (
     "StateMachine",
 )
 
+BLAST_RADIUS_SHARED_SEGMENTS = (
+    "/libraries/",
+    "/library/",
+    "/commons/",
+    "/common/",
+    "/shared/",
+    "/starter/",
+    "/starters/",
+    "/sdk/",
+    "/core/",
+    "/api/",
+    "/spi/",
+    "/proto/",
+    "/schema/",
+)
+
+BLAST_RADIUS_BUILD_FILES = (
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "package.json",
+    "go.mod",
+    "Cargo.toml",
+    "pyproject.toml",
+    "requirements.txt",
+)
+
+BLAST_RADIUS_INFRA_EXTENSIONS = (".sql", ".lua", ".proto", ".avsc", ".graphql", ".thrift")
+
+BLAST_RADIUS_INFRA_KEYWORDS = (
+    "Serializer",
+    "Deserializer",
+    "Codec",
+    "Feign",
+    "Dubbo",
+    "Rpc",
+    "Client",
+    "Configuration",
+    "Properties",
+    "Listener",
+    "Consumer",
+    "Producer",
+    "Publisher",
+    "Aspect",
+    "Interceptor",
+    "Filter",
+    "Lock",
+    "ThreadPool",
+    "Scheduler",
+    "Redis",
+    "Redisson",
+    "Rabbit",
+    "Kafka",
+    "Mongo",
+    "Transaction",
+)
+
+MODULE_CONTAINER_ROOTS = ("apps", "modules", "services", "packages", "libraries")
+
 
 @dataclass(frozen=True)
 class FileChange:
@@ -237,6 +299,69 @@ def should_exclude(path: str, is_binary: bool, extra_excludes: tuple[str, ...]) 
         if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(path, pat):
             return True
     return False
+
+
+def module_bucket(path: str) -> str | None:
+    parts = Path(path).parts
+    if len(parts) >= 2 and parts[0] in MODULE_CONTAINER_ROOTS:
+        return f"{parts[0]}/{parts[1]}"
+    return None
+
+
+def detect_blast_radius(
+    kept: list[FileChange],
+    explicit_flag: bool | None = None,
+) -> tuple[bool, list[dict[str, object]]]:
+    """Deterministically flag changes likely to affect callers/consumers outside the diff."""
+    if explicit_flag is False:
+        return False, []
+
+    prod_files = [fc for fc in kept if not fc.is_test]
+    shared_files: list[str] = []
+    build_files: list[str] = []
+    infra_files: list[str] = []
+    module_files: dict[str, list[str]] = {}
+
+    for fc in prod_files:
+        path = fc.path
+        norm = f"/{path.lstrip('/').lower()}"
+        name = Path(path).name
+        stem = Path(path).stem
+        ext = Path(path).suffix.lower()
+
+        if any(seg in norm for seg in BLAST_RADIUS_SHARED_SEGMENTS):
+            shared_files.append(path)
+        if name in BLAST_RADIUS_BUILD_FILES:
+            build_files.append(path)
+        if ext in BLAST_RADIUS_INFRA_EXTENSIONS or (
+            fc.tier == "core" and any(kw in stem for kw in BLAST_RADIUS_INFRA_KEYWORDS)
+        ):
+            infra_files.append(path)
+
+        bucket = module_bucket(path)
+        if bucket and fc.tier == "core":
+            module_files.setdefault(bucket, []).append(path)
+
+    triggers: list[dict[str, object]] = []
+    if explicit_flag is True:
+        triggers.append({"reason": "explicit_flag", "files": []})
+    if shared_files:
+        triggers.append({"reason": "shared_module", "files": sorted(set(shared_files))})
+    if build_files:
+        triggers.append({"reason": "dependency_or_build", "files": sorted(set(build_files))})
+    if infra_files:
+        triggers.append({"reason": "contract_or_infra", "files": sorted(set(infra_files))})
+    if len(module_files) >= 2:
+        sample = [files[0] for _, files in sorted(module_files.items())]
+        triggers.append(
+            {
+                "reason": "cross_module",
+                "modules": sorted(module_files),
+                "files": sample,
+            }
+        )
+
+    return bool(triggers), triggers
 
 
 def parse_numstat_z(raw: str) -> list[FileChange]:
@@ -554,9 +679,21 @@ def cmd_init(args: argparse.Namespace) -> int:
             tier1_chunks_data.append(entry)
             all_chunks_data.append(entry)
 
+    needs_blast_radius, blast_radius_triggers = detect_blast_radius(kept, args.blast_radius)
+
     file_map_file: str | None = None
-    if len(all_chunks_data) > 1 or skipped_renames or skipped_tests:
+    if len(all_chunks_data) > 1 or skipped_renames or skipped_tests or needs_blast_radius:
         map_lines: list[str] = [f"# 全分支变更文件地图（相对 {base_label}）", ""]
+        if needs_blast_radius:
+            map_lines.append("## 高危影响面信号（建议先做 Diff 外 Blast-Radius 核查）")
+            for trig in blast_radius_triggers:
+                reason = trig["reason"]
+                files = trig.get("files") or []
+                mods = trig.get("modules")
+                detail = ", ".join(mods) if isinstance(mods, list) and mods else ", ".join(files[:10])  # type: ignore[arg-type]
+                suffix = f" 等 {len(files)} 处" if isinstance(files, list) and len(files) > 10 and not mods else ""
+                map_lines.append(f"- `{reason}`: {detail or '手动启用'}{suffix}")
+            map_lines.append("")
         if tier1_chunks_data:
             map_lines.append("## Tier 1 核心逻辑分片（双审精审）")
             for c in tier1_chunks_data:
@@ -603,6 +740,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         "deleted": sum(f.deleted for f in kept),
         "tiered_mode": tiered_mode,
         "is_large_diff": is_large_diff,
+        "needs_blast_radius": needs_blast_radius,
+        "blast_radius_triggers": blast_radius_triggers,
         "skipped_renames": skipped_renames,
         "skipped_tests": skipped_tests,
         "skipped_noise": skipped_noise,
@@ -694,6 +833,9 @@ def main() -> int:
     p_init.add_argument("--committed-only", action="store_true")
     p_init.add_argument("--include-tests", action="store_true")
     p_init.add_argument("--tiered", action="store_true", help="Force tier1/tier2 risk stratification")
+    br_group = p_init.add_mutually_exclusive_group()
+    br_group.add_argument("--blast-radius", dest="blast_radius", action="store_true", default=None, help="Force blast-radius outside-diff check")
+    br_group.add_argument("--no-blast-radius", dest="blast_radius", action="store_false", help="Disable automatic blast-radius trigger")
     p_init.add_argument("--exclude", action="append", default=[])
     p_init.add_argument("--max-lines", type=int, default=1200)
     p_init.add_argument("--max-chars", type=int, default=40_000)

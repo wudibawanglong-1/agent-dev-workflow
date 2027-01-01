@@ -8,7 +8,7 @@ description: >-
   by default) and `/flow` headless delivery compatibility. Use whenever the user asks
   to run review-loop, auto review-and-fix, multi-round code review loop, or mentions
   "review-loop", "自动review修复", "双审自动修", or "循环review".
-argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>] [--check-cmd <cmd>] [--dry-run]"
+argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>] [--check-cmd <cmd>] [--blast-radius|--no-blast-radius] [--dry-run]"
 ---
 
 # Review-Loop Skill（主控编排 · 每轮全新双审 · 零阻塞收敛）
@@ -17,55 +17,45 @@ argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>
 
 ## 定位边界与铁律
 
-- **职责单一**：独立可单跑；编码分批实现与修复闭环由 `/orchestrator` 独占。被 `/flow` 托管时，**只负责执行指定范围的独立终审与闭合**，不自行决定是否该被调用。
-- **零台账耦合（适配 `/flow` 硬不变量）**：本技能 **100% 独立可单跑、严禁读写飞书台账**；被 `/flow deliver` 拉起时仅按边界契约收发输入/输出。
-- **Reviewer 每轮必开新**：双审调用**严禁**传 `--conversation` / `--resume`；每轮都是无历史包袱的全新只读会话（`agy --mode plan` 与 `gpt --sandbox read-only`，脚本自动注入 `SKIP_JAVA_QUALITY_HOOK=1`）。
-- **测试文件默认跳过**：测试文件（`src/test/**`、`*Test.java`、`*_test.*`、`*.spec.*`）及 `R100` 纯重命名、二进制/锁文件默认 0-Token 跳过，不污染双审上下文；仅在核查核心事务/Lua/索引测试保真度时按需点查，或显式传 `--include-tests`。
-- **防补丁螺旋**：R2+ 仅审**上轮修复的精确增量 Diff** 并附带精简 `ledger.md`（明令禁重提 `WONT_FIX` / `ASK_HUMAN`，禁发散新 `P2`）。
-- **严禁擅自提交**：除非用户或外层 `/flow` 收尾流程明确要求，运行前后禁止 `git commit` / `git push`。
-- **静默后台兜底**：若用户显式要求“脱离当前窗口后台无人值守跑”，再回退调用独立 CLI `~/.local/bin/review-loop`。
+- **职责与零耦合**：100% 独立可单跑、严禁读写飞书台账；编码拆批由 `/orchestrator` 独占；被 `/flow` 托管时仅按契约执行指定范围终审，不自行决定是否调用。
+- **Reviewer 每轮必开新**：双审严禁传 `--conversation` / `--resume`，每轮全新只读（`agy --mode plan` ∥ `gpt --sandbox read-only`，自动注 `SKIP_JAVA_QUALITY_HOOK=1`）。
+- **默认跳过噪音**：测试文件（`src/test/**`、`*Test.java`、`*_test.*`、`*.spec.*`）、`R100` 纯重命名及二进制/锁文件默认 0-Token 跳过；核查事务/Lua/索引测试保真度时按需点查，或显式传 `--include-tests`。
+- **防补丁螺旋**：R2+ 仅审上轮修复的精确增量 Diff 并附精简 `ledger.md`（禁重提 `WONT_FIX` / `ASK_HUMAN`，禁发散新 `P2`）。
+- **严禁擅自提交**：除非用户或外层 `/flow` 明确要求，禁止 `git commit` / `git push`。
+- **后台兜底**：仅用户显式要求脱离当前窗口后台跑时，回退独立 CLI `~/.local/bin/review-loop`。
 
 ## 参数映射
 
-- **最大轮次**：支持 `1~5` 轮，默认 `3` 轮（合入后/提测前全分支终审推荐 `2` 轮）；零阻塞项提前结束。
-- **对比基准**：默认 `origin/master`（自动取 `merge-base`，依次回退 `origin/main` → `HEAD`）；仅审未提交改动传 `--base HEAD`。**若分支可能已合入主干，必显式传交付实际基准（如 `start_sha`）**——空 diff 是事实，不能单独证明审查完成。
-- **仅审已提交**：工作区含无关脏改动或做最终分支验收必传 `--committed-only`。
-- **上下文与门禁**：`--spec <path>`（实施方案，如 `/tmp/orch-<id>/impl.md`，按需查阅禁全文内联；同目录若有 `common.md` 一并作为既有拍板参考）、`--check-cmd "<cmd>"`（如 `mvn -B -pl <modules> -am -DskipTests test-compile`）、`--dry-run`（仅跑 R1 双审与主控裁决不改代码）、`--include-tests`、`--out-dir <path>`（如 `/flow` 可指定落 `<orch_dir>/review-loop/`）。
+- **轮次与基准**：`--rounds 1..5`（默认 3，合入前终审推荐 2，零阻塞即收）；`--base` 默认 `origin/master`（回退 `origin/main` → `HEAD`，未提交改动用 `--base HEAD`；分支已合主干时必传实际交付基准 `start_sha`）；`--committed-only` 仅审已提交。
+- **上下文与门禁**：`--spec <path>`（实施稿，按需查禁内联；同目录 `common.md` 一并参考）、`--check-cmd "<cmd>"`、`--blast-radius` / `--no-blast-radius`（强制开/关 Diff 外影响面核查，默认由脚本按高危信号自动判定）、`--dry-run`（仅跑 R1 裁决不改代码）、`--include-tests`、`--out-dir <path>`。
 
 ## 标准闭环流程
 
-确定性 Git 快照、过滤分层与漏修核对统一走极薄助手：
-`HELPER=~/.agents/skills/review-loop/scripts/review_helper.py`
+确定性 Git 快照、分层、影响面信号与漏修核对统一走极薄助手：`HELPER=~/.agents/skills/review-loop/scripts/review_helper.py`
 
-### R0. 初始化与工作区洁净检查
+### R0. 初始化、洁净闸门与 Blast-Radius 预检
 
-1. 运行 `python3 "$HELPER" init`（透传 `--base` / `--committed-only` / `--include-tests` / `--out-dir`），获得：
-   - 状态目录 `out_dir`（默认 `/tmp/review-loop-<timestamp>-...`，存放 `ledger.md`、`contract-brief.md`、`r<N>-{agy,gpt}.md`、`r<N>-delta.diff`、`check-r<N>.log`）；
-   - 无污染初始快照 `initial_tree`（报告附 `git diff <initial_tree>` 整体回溯）；
-   - 自动过滤测试文件、`R100` 纯重命名与锁/二进制文件后的分片清单（`tier1_chunks`、`tier2_chunks`、`is_large_diff`、`file_map_file`）。
-2. **洁净闸门**：若传了 `--committed-only` 且 `dirty_overlap_files` 非空（工作区未提交修改与待审文件重叠），**暂停并提示先 `git stash` / 提交**（无头模式下返回 `BLOCKED`）；若 `chunks` 为空，须核清是“确实无待审生产增量”还是“基准选错 / 被过滤排空”——后者返 `BLOCKED` 而非假 `PASS`。
-3. 在 `<out_dir>/ledger.md` 初始化账本（记录 `initial_tree`、基准、配置与空表）。
+1. 运行 `python3 "$HELPER" init`（透传 `--base` / `--committed-only` / `--include-tests` / `--blast-radius` / `--no-blast-radius` / `--out-dir`），获取 `out_dir`、`initial_tree`、分层分片（`tier1_chunks`、`tier2_chunks`、`is_large_diff`、`file_map_file`）及 0-Token 高危信号（`needs_blast_radius`、`blast_radius_triggers`）。
+2. **洁净闸门**：`--committed-only` 且 `dirty_overlap_files` 非空 → 暂停提示 `git stash` 或提交（无头返 `BLOCKED`）；`chunks` 为空须核清是无生产增量还是基准选错，后者返 `BLOCKED` 而非假 `PASS`。初始化 `<out_dir>/ledger.md`。
+3. **高危变更 Diff 外影响面核查（Blast-Radius，仅 `needs_blast_radius == true` 时触发）**：
+   - 针对 `blast_radius_triggers` 命中的公共库/依赖/契约/基础设施或跨模块核心文件，由主控只读检索 **Diff 外一至两跳调用方、MQ/RPC 消费方、序列化/配置依赖**，沉淀 `<out_dir>/blast-radius.md`（**≤ 40 行**），仅列：① Diff 外依赖点（`文件:行号`）；② 须守住的跨边界安全假设（序列化/旧数据/锁/资源隔离）；③ 可实证验证命令或单测点（不靠口头宣称“兼容”）。普通单模块改动不触发（0 开销）。
 
-### R1 大 Diff 分层漏斗（当脚本返回 `is_large_diff == true`）
+### R1 大 Diff 分层漏斗（`is_large_diff == true`）
 
-避免把大改动硬塞给双审导致上下文污染、跨模块失明或主控爆仓：
-1. **Tier 1 / Tier 2 风险分层（由 `review_helper.py` 自动分桶，涉及外部契约/序列化/状态枚举时须人工提级为 Tier 1）**：
-   - **`tier1_chunks`（核心逻辑/事务/并发/MQ/SQL/配置/契约）**：走 `agy`（`gemini-4-carbon-high`）∥ `gpt` 全新双审精审；
-   - **`tier2_chunks`（纯 DTO/VO/Entity/Enum/Converter 等样板）**：**不混入核心双审**；仅派 **1 次单模型轻审**（`gemini-4-neon-high`）快扫硬规范，其余按需点查。
-2. **跨片契约上下文**：若已有 `--spec`（如 `impl.md`）直接引用对应章节，**不再重复提炼第三份 `contract-brief.md`**；仅在无 `--spec` 或出现跨片新增契约差异时补精简 `<out_dir>/contract-brief.md`。
-3. **分波次推进（防主控窗口撑爆）**：按依赖顺序分波次审（契约/数据/消费层 → 核心业务编排层），每波次按当前上下文与资源压力控制并发；每波次回收后立即去重核实写入 `ledger.md` 再开下一波次。
+1. **Tier 1 / Tier 2 分层**（涉外部契约/序列化/状态枚举须人工提级为 Tier 1）：`tier1_chunks` 走 `agy`（`gemini-4-carbon-high`）∥ `gpt` 双审精审；`tier2_chunks`（纯 DTO/VO/Entity/Enum/Converter）仅派 1 次单模型轻审（`gemini-4-neon-high`）快扫硬规范。
+2. **跨片契约**：已有 `--spec` 直接引用章节，不另造 `contract-brief.md`；仅无 `--spec` 或跨片新增契约差异时补精简 `<out_dir>/contract-brief.md`。
+3. **分波次推进**：按依赖顺序（契约/数据/消费 → 核心编排）分波次回收并去重写入 `ledger.md`，防主控窗口撑爆。
 
 ### 循环 Round `N` = `1 .. max_rounds`
 
 #### Step 1：并行拉起全新只读双审（`agy` ∥ `gpt`）
 
-- 默认模型：`/agy` 核心双审（单包或 `tier1_chunks`）用 `gemini-4-carbon-high`（`--mode plan`；`tier2_chunks` 轻审与 Step 3 Fixer 保持 `gemini-4-neon-high` 保障写审异构），`/gpt` 用 `gpt-6.3-astra` `medium`（`--sandbox read-only`；显式指定时按规范透传）。
-- 通过 `~/.agents/skills/agy/scripts/run_agy.sh` 与 `~/.agents/skills/gpt/scripts/run_gpt.sh` **并发后台拉起、等自然退出（禁轮询）**；每轮必开新会话（禁 `--conversation` / `--resume`）。
-- **覆盖门禁**：若任一 Tier 1 分片双模型均失败（0 覆盖），绝不宣布 `PASS`，直接报 `BLOCKED`；单模型失败时须在报告中显式注明降级为单审的实际覆盖范围。
-- **双审提示词约束**（精简落盘用 `--prompt-file` 传参）：
-  - **R1 全量初审**：传入本片 diff 路径 + `file-map.md`（多片时）+ 可选 `--spec`（或跨片 `contract-brief.md`）；要求只读查源码核实后输出结构化 Markdown：`[ID][P0|P1|P2][类别][概率][预估行数] 文件:行号 — 标题`、具体触发路径、最小修复建议；无实质问题回 `LGTM` **并附简短已核验的关键不变量与源码锚点**（禁无证据纯 `LGTM`，仍严禁凑 `P2`）。
-  - **R2+ 增量复审**：**仅传 `r<N-1>-delta.diff` 路径 + `<out_dir>/ledger.md` 路径**；明令只查两件事——① 上轮 `FIXED` 是否修到位；② 修复是否引入新 `P0`/真实 `P1`。无新前提变化时不重提 `WONT_FIX`/`ASK_HUMAN`，禁发散新 `P2`/风格建议；无新阻塞直接回 `LGTM`。
-- 回收结果统一用 `--save-result <out_dir>/r<N>-agy.md`、`--save-result <out_dir>/r<N>-gpt.md` 原子落盘，不在主控回复粘贴报告全文。
+- 默认模型：核心双审 `/agy` 用 `gemini-4-carbon-high`（`--mode plan`；`tier2` 轻审与 Fixer 用 `gemini-4-neon-high` 保写审异构），`/gpt` 用 `gpt-6.3-astra` `medium`（`--sandbox read-only`）。
+- 用 `run_agy.sh` 与 `run_gpt.sh` **并发后台拉起、等自然退出（禁轮询）**；每轮必开新会话。任一 Tier 1 分片双模型均失败（0 覆盖）直接报 `BLOCKED`，禁宣布 `PASS`；单模型失败须在报告注明实际覆盖。
+- **双审提示词约束**（落盘用 `--prompt-file` 传参）：
+  - **R1 全量初审**：传本片 diff 路径 + `file-map.md`（多片时）+ 可选 `--spec` / `contract-brief.md` + `<out_dir>/blast-radius.md`（存在时，**只传路径不内联**，要求核查 Diff 是否破坏外部依赖假设）；只读查源码核实后输出 `[ID][P0|P1|P2][类别][概率][预估行数] 文件:行号 — 标题`、触发路径与最小修复；无实质问题回 `LGTM` 并附已核验关键不变量与源码锚点（禁无证据纯 `LGTM`，禁凑 `P2`）。
+  - **R2+ 增量复审**：**仅传 `r<N-1>-delta.diff` + `<out_dir>/ledger.md`**（若修复触及外部契约再附 `blast-radius.md`）；只查 ① 上轮 `FIXED` 是否修到位；② 是否引入新 `P0`/真 `P1`；禁重提 `WONT_FIX`/`ASK_HUMAN` 或发散新 `P2`。
+- 回收统一 `--save-result <out_dir>/r<N>-{agy,gpt}.md` 原子落盘，不在主控回复贴全文。
 
 #### Step 2：当前主控独立核实与第一性原理裁决
 
