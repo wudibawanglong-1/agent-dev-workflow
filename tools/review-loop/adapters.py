@@ -200,7 +200,7 @@ def run_codex_review(
     cmd.append("-")
 
     codex_env = _build_hook_env(skip_java_hook=True)
-    codex_env["CAVEMAN_DEFAULT_MODE"] = os.environ.get("GPT_CAVEMAN_MODE", "off")
+    codex_env["CAVEMAN_DEFAULT_MODE"] = (os.environ.get("GPT_CAVEMAN_MODE") or "").strip() or "off"
 
     try:
         proc = subprocess.run(

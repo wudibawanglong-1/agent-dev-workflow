@@ -95,6 +95,84 @@ if [[ -n "$conversation_id" && -n "$worktree_name" ]]; then
   exit 2
 fi
 
+parse_duration() {
+  local flag="$1" raw="$2"
+  if [[ -z "$raw" || "$raw" == "0" || "$raw" == "none" ]]; then
+    printf '\t\n'
+    return 0
+  fi
+  python3 - "$flag" "$raw" <<'PY'
+import re, sys
+
+flag, raw = sys.argv[1], sys.argv[2].strip()
+# Pure numeric seconds (e.g. "90" or "1.5") -> normalize to "<raw>s" for Go duration flags.
+if re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)", raw):
+    sec = float(raw)
+    if sec <= 0:
+        print("\t")
+    else:
+        print(f"{sec:g}\t{raw}s")
+    sys.exit(0)
+
+# Native Go time.ParseDuration grammar (strict unit case, supports compound like "1h30m", "250ms", ".5s").
+unit_mult = {
+    "ns": 1e-9,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "μs": 1e-6,
+    "ms": 1e-3,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+}
+token_re = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)")
+pos = 0
+total = 0.0
+while pos < len(raw):
+    m = token_re.match(raw, pos)
+    if not m:
+        sys.stderr.write(f"Invalid {flag} duration: {raw}\n")
+        sys.exit(2)
+    total += float(m.group(1)) * unit_mult[m.group(2)]
+    pos = m.end()
+if pos == 0:
+    sys.stderr.write(f"Invalid {flag} duration: {raw}\n")
+    sys.exit(2)
+if total <= 0:
+    print("\t")
+else:
+    print(f"{total:g}\t{raw}")
+PY
+}
+
+# Validate duration flags BEFORE creating out_dir or git worktrees.
+timeout_pair="$(parse_duration --timeout "$timeout_val")"
+timeout_sec=""
+timeout_go=""
+if [[ -n "$timeout_pair" ]]; then
+  IFS=$'\t' read -r timeout_sec timeout_go <<<"$timeout_pair"
+fi
+idle_pair="$(parse_duration --idle-timeout "$idle_timeout_val")"
+idle_timeout_sec=""
+if [[ -n "$idle_pair" ]]; then
+  IFS=$'\t' read -r idle_timeout_sec _idle_go <<<"$idle_pair"
+fi
+
+if [[ -n "$prompt_file" && ! -f "$prompt_file" ]]; then
+  echo "Prompt file not found: $prompt_file" >&2
+  exit 2
+fi
+if [[ -n "$hook_files_file" && ! -f "$hook_files_file" ]]; then
+  echo "Hook files list not found: $hook_files_file" >&2
+  exit 2
+fi
+
+run_cwd="$(abspath "$cwd_dir")"
+if [[ ! -d "$run_cwd" ]]; then
+  echo "Target --cwd directory does not exist: $run_cwd" >&2
+  exit 2
+fi
+
 if [[ -z "$out_dir" ]]; then
   out_dir="$(mktemp -d "${TMPDIR:-/tmp}/agy-delegate.XXXXXX")"
 else
@@ -106,10 +184,6 @@ if [[ -n "$save_result" ]]; then
 fi
 
 if [[ -n "$prompt_file" ]]; then
-  if [[ ! -f "$prompt_file" ]]; then
-    echo "Prompt file not found: $prompt_file" >&2
-    exit 2
-  fi
   prompt_path="$(abspath "$prompt_file")"
 else
   prompt_path="$out_dir/prompt.txt"
@@ -122,17 +196,7 @@ if [[ ! -s "$prompt_path" ]]; then
 fi
 
 if [[ -n "$hook_files_file" ]]; then
-  if [[ ! -f "$hook_files_file" ]]; then
-    echo "Hook files list not found: $hook_files_file" >&2
-    exit 2
-  fi
   hook_files_file="$(abspath "$hook_files_file")"
-fi
-
-run_cwd="$(abspath "$cwd_dir")"
-if [[ ! -d "$run_cwd" ]]; then
-  echo "Target --cwd directory does not exist: $run_cwd" >&2
-  exit 2
 fi
 
 worktree_dir=""
@@ -207,8 +271,8 @@ fi
 
 extra_args=()
 [[ -n "$conversation_id" ]] && extra_args+=(--conversation "$conversation_id")
-if [[ -n "$timeout_val" && "$timeout_val" != "0" && "$timeout_val" != "none" ]]; then
-  extra_args+=(--print-timeout "$timeout_val")
+if [[ -n "$timeout_go" ]]; then
+  extra_args+=(--print-timeout "$timeout_go")
 fi
 
 # Always reset inherited Java Hook env vars before applying explicit flags.
@@ -217,30 +281,6 @@ env_args=(-u SKIP_JAVA_QUALITY_HOOK -u JAVA_QUALITY_HOOK_FILES -u JAVA_QUALITY_H
 [[ -n "$hook_files" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES="$hook_files")
 [[ -n "$hook_files_file" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES_FILE="$hook_files_file")
 
-parse_duration() {
-  local flag="$1" raw="$2"
-  if [[ -z "$raw" || "$raw" == "0" || "$raw" == "none" ]]; then
-    echo ""
-    return 0
-  fi
-  python3 - "$flag" "$raw" <<'PY'
-import re, sys
-flag, raw = sys.argv[1], sys.argv[2].strip().lower()
-m = re.fullmatch(r"(\d+(?:\.\d+)?)(s|m|h)?", raw)
-if not m:
-    sys.stderr.write(f"Invalid {flag} duration: {raw}\n")
-    sys.exit(2)
-val = float(m.group(1))
-unit = m.group(2) or "s"
-mult = {"s": 1.0, "m": 60.0, "h": 3600.0}[unit]
-sec = val * mult
-print("" if sec <= 0 else sec)
-PY
-}
-
-timeout_sec="$(parse_duration --timeout "$timeout_val")"
-idle_timeout_sec="$(parse_duration --idle-timeout "$idle_timeout_val")"
-
 cmd=(agy --model "$model" --mode "$mode" --output-format stream-json)
 [[ "${#extra_args[@]}" -gt 0 ]] && cmd+=("${extra_args[@]}")
 cmd+=(--print "$effective_prompt")
@@ -248,7 +288,7 @@ cmd+=(--print "$effective_prompt")
 rc=0
 start_ts="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
 if [[ -n "$timeout_sec" || -n "$idle_timeout_sec" ]]; then
-  python3 - "$run_cwd" "${timeout_sec:-0}" "${idle_timeout_sec:-0}" "$out_dir/raw.json" "$out_dir/stderr.log" env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" <<'PY' || rc=$?
+  python3 - "$run_cwd" "${timeout_sec:-0}" "${idle_timeout_sec:-0}" "$out_dir/raw.json" "$out_dir/stderr.log" env ${env_args[@]+"${env_args[@]}"} "${cmd[@]}" <<'PY' &
 import os, signal, subprocess, sys, time
 
 cwd = sys.argv[1]
@@ -259,6 +299,16 @@ idle_limit = float(sys.argv[3])
 stdout_p, stderr_p = sys.argv[4], sys.argv[5]
 argv = sys.argv[6:]
 
+cancelled_sig = None
+
+def _on_signal(signum, _frame):
+    global cancelled_sig
+    if cancelled_sig is None:
+        cancelled_sig = signum
+
+signal.signal(signal.SIGTERM, _on_signal)
+signal.signal(signal.SIGINT, _on_signal)
+
 def total_output_bytes():
     total = 0
     for p in (stdout_p, stderr_p):
@@ -268,49 +318,90 @@ def total_output_bytes():
             pass
     return total
 
-def terminate_group(proc):
+def pgrp_alive(pgid):
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+def terminate_group(proc, pgid):
+    try:
+        os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not pgrp_alive(pgid):
+            return
+        time.sleep(0.1)
+    if pgrp_alive(pgid) or proc.poll() is None:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.wait()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
 
 timed_out_msg = ""
-with open(stdout_p, "wb") as fout, open(stderr_p, "wb") as ferr:
-    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=fout, stderr=ferr, start_new_session=True)
-    started = time.monotonic()
-    last_activity = started
-    last_bytes = 0
-    while True:
-        code = proc.poll()
-        if code is not None:
-            sys.exit(code)
-        now = time.monotonic()
-        cur_bytes = total_output_bytes()
-        if cur_bytes != last_bytes:
-            last_bytes = cur_bytes
-            last_activity = now
-        if hard_wall_limit > 0 and (now - started) >= hard_wall_limit:
-            terminate_group(proc)
-            timed_out_msg = f"\nrun_agy.sh: command wall timed out after {wall_limit:g}s\n"
-            break
-        if idle_limit > 0 and (now - last_activity) >= idle_limit:
-            terminate_group(proc)
-            timed_out_msg = f"\nrun_agy.sh: command idle timed out after {idle_limit:g}s (no stream-json/stderr growth)\n"
-            break
-        time.sleep(min(2.0, idle_limit / 4.0 if idle_limit > 0 else 2.0))
-if timed_out_msg:
-    with open(stderr_p, "ab") as ferr_append:
-        ferr_append.write(timed_out_msg.encode("utf-8"))
-    sys.exit(124)
+exit_code = None
+proc = None
+pgid = None
+try:
+    with open(stdout_p, "wb") as fout, open(stderr_p, "wb") as ferr:
+        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=fout, stderr=ferr, start_new_session=True)
+        pgid = proc.pid
+        started = time.monotonic()
+        last_activity = started
+        last_bytes = 0
+        while True:
+            if cancelled_sig is not None:
+                timed_out_msg = f"\nrun_agy.sh: interrupted by signal {cancelled_sig}\n"
+                exit_code = 128 + cancelled_sig
+                break
+            code = proc.poll()
+            if code is not None:
+                exit_code = code
+                break
+            now = time.monotonic()
+            cur_bytes = total_output_bytes()
+            if cur_bytes != last_bytes:
+                last_bytes = cur_bytes
+                last_activity = now
+            if hard_wall_limit > 0 and (now - started) >= hard_wall_limit:
+                timed_out_msg = f"\nrun_agy.sh: command wall timed out after {wall_limit:g}s\n"
+                exit_code = 124
+                break
+            if idle_limit > 0 and (now - last_activity) >= idle_limit:
+                timed_out_msg = f"\nrun_agy.sh: command idle timed out after {idle_limit:g}s (no stream-json/stderr growth)\n"
+                exit_code = 124
+                break
+            time.sleep(min(0.5, idle_limit / 4.0 if idle_limit > 0 else 0.5))
+finally:
+    if proc is not None and pgid is not None:
+        if cancelled_sig is not None or exit_code == 124 or proc.poll() is None or pgrp_alive(pgid):
+            terminate_group(proc, pgid)
+    if timed_out_msg:
+        with open(stderr_p, "ab") as ferr_append:
+            ferr_append.write(timed_out_msg.encode("utf-8"))
+
+sys.exit(exit_code if exit_code is not None else 1)
 PY
+  watchdog_pid=$!
+  trap 'kill -TERM "$watchdog_pid" 2>/dev/null || true' TERM INT
+  while true; do
+    rc=0
+    wait "$watchdog_pid" || rc=$?
+    if kill -0 "$watchdog_pid" 2>/dev/null; then
+      continue
+    fi
+    break
+  done
+  trap - TERM INT
 else
   (
     cd "$run_cwd" || exit 2
@@ -349,43 +440,57 @@ stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stder
 data = None
 init_conv_id = ""
 last_step_summary = ""
+saw_stream_event = False
 stripped = raw_text.strip()
 if stripped:
-    # Support both stream-json NDJSON (init / step_update / result) and legacy single JSON.
-    try:
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict):
-            data = parsed.get("result") if parsed.get("event") == "result" and isinstance(parsed.get("result"), dict) else parsed
-    except json.JSONDecodeError:
-        for line in stripped.splitlines():
-            line = line.strip()
-            if not (line.startswith("{") and line.endswith("}")):
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            ev = obj.get("event")
-            if ev == "init" and obj.get("conversation_id"):
+    # Parse stream-json NDJSON strictly: only event=="result" (with dict payload) is a terminal result.
+    for line in stripped.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev = obj.get("event")
+        if ev == "init":
+            saw_stream_event = True
+            if obj.get("conversation_id"):
                 init_conv_id = obj.get("conversation_id")
-            elif ev == "step_update" and isinstance(obj.get("step_update"), dict):
-                su = obj["step_update"]
-                if not init_conv_id and su.get("conversation_id"):
-                    init_conv_id = su.get("conversation_id")
-                s_idx = su.get("step_index")
-                s_type = su.get("step_type") or ""
-                s_tool = su.get("tool_name") or ""
-                s_state = su.get("state") or ""
-                label = f"{s_type}:{s_tool}" if s_tool else s_type
-                last_step_summary = f"step {s_idx} ({label} {s_state})".strip()
-            elif ev == "result" and isinstance(obj.get("result"), dict):
+        elif ev == "step_update":
+            saw_stream_event = True
+            su = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else {}
+            if not init_conv_id and su.get("conversation_id"):
+                init_conv_id = su.get("conversation_id")
+            s_idx = su.get("step_index")
+            s_type = su.get("step_type") or ""
+            s_tool = su.get("tool_name") or ""
+            s_state = su.get("state") or ""
+            label = f"{s_type}:{s_tool}" if s_tool else s_type
+            last_step_summary = f"step {s_idx} ({label} {s_state})".strip()
+        elif ev == "result":
+            saw_stream_event = True
+            if isinstance(obj.get("result"), dict):
                 data = obj["result"]
-            elif "response" in obj or "conversation_id" in obj:
-                data = obj
+        elif ev is None and not saw_stream_event and ("response" in obj or ("status" in obj and "conversation_id" in obj)):
+            # Backward-compatible fallback for legacy non-event single JSON envelopes only.
+            data = obj
 
-if isinstance(data, dict):
+missing_terminal_result = not isinstance(data, dict)
+if missing_terminal_result:
+    if rc == 0:
+        rc = 1
+    conv_id = init_conv_id or input_conv_id
+    status = "ERROR"
+    response = ""
+    error_msg = ""
+    cumulative_duration = ""
+    num_turns = ""
+    finished_reason = ""
+    usage = {}
+else:
     conv_id = data.get("conversation_id") or init_conv_id or input_conv_id
     status = data.get("status") or ("OK" if rc == 0 else "ERROR")
     response = data.get("response") or ""
@@ -394,15 +499,6 @@ if isinstance(data, dict):
     num_turns = data.get("num_turns", "")
     finished_reason = data.get("finished_reason") or ""
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-else:
-    conv_id = init_conv_id or input_conv_id
-    status = "OK" if rc == 0 else "ERROR"
-    response = "" if init_conv_id else raw_text
-    error_msg = ""
-    cumulative_duration = ""
-    num_turns = ""
-    finished_reason = ""
-    usage = {}
 
 duration = wall_duration
 total_tokens = usage.get("total_tokens")
@@ -412,7 +508,9 @@ if total_tokens is None and (usage.get("input_tokens") is not None or usage.get(
 if not error_msg and rc != 0:
     err_lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
     error_msg = err_lines[-1] if err_lines else ""
-    if last_step_summary and rc == 124:
+    if not error_msg and missing_terminal_result:
+        error_msg = "run_agy.sh: missing terminal result event in stream-json output"
+    if last_step_summary and (rc == 124 or missing_terminal_result):
         error_msg = f"{error_msg} [last_step: {last_step_summary}]".strip()
 
 def classify_failure(exit_code, st, err_text, stderr_str, fin_reason):
@@ -487,6 +585,10 @@ kv("result_file", result_path)
 if error_msg:
     kv("error", error_msg.splitlines()[0][:240])
 PY
+
+if [[ -f "$out_dir/meta.json" ]]; then
+  rc="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("exit", 1)))' "$out_dir/meta.json" 2>/dev/null || echo 1)"
+fi
 
 if [[ -f "$STATS_BIN" && -f "$out_dir/meta.json" ]]; then
   resumed_flag=()
