@@ -31,19 +31,19 @@ DELEGATION_PROMPT
 
 ### 关键参数与纪律
 
-1. **沙箱与 Java Quality Hook 控制**：
-   - **纯静态代码审查**强制传 `--sandbox read-only`（脚本自动注入 `SKIP_JAVA_QUALITY_HOOK=1`；可传 `--save-result <路径>` 由脚本原子落盘）。
-   - 凡**只读 L1 验证、L2 环境验证、线上排查、测试用例生成、上线文档核查或非 Java 脚本**，即使因需联网/工具使用 `danger-full-access` 或 `workspace-write`，也**必须显式传 `--skip-java-hook`**，防止 Stop Hook 扫描无关改动并覆盖 `result.txt`。
-   - 仅当本轮实际编改 Java 代码/单测时保留 Hook，共享工作区配合 `--hook-files`（或用 `--worktree` 隔离，worktree 内不提前 `git commit`）。
+1. **沙箱与仓库质量 Hook 控制**：
+   - **纯静态代码审查**强制传 `--sandbox read-only`（脚本自动注入 `SKIP_REPO_QUALITY_HOOK=1` 与 `SKIP_JAVA_QUALITY_HOOK=1`；可传 `--save-result <路径>` 由脚本原子落盘）。
+   - 凡**只读 L1 验证、L2 环境验证、线上排查、测试用例生成、上线文档核查或文档/脚本类非核心代码任务**，即使因需联网/工具使用 `danger-full-access` 或 `workspace-write`，也**必须显式传 `--skip-repo-hook`**（`--skip-java-hook` 为兼容别名，强制开启用 `--enable-repo-hook`），防止 Stop Hook 扫描无关改动并覆盖 `result.txt`。
+   - 仅当本轮实际编改受 Hook 校验的源码/单测（如 Java）时保留 Hook，共享工作区配合 `--hook-files`（或用 `--worktree` 隔离，worktree 内不提前 `git commit`）。
 2. **双输出协议**：可写沙箱的审查/验收/排查任务要求 Codex 将完整报告与日志写入指定绝对路径，`result.txt` 仅留精炼执行摘要（结论、关键风险/阻塞项、P0/P1/P2 计数与产物路径，禁贴大段全文）；`--sandbox read-only` 时严禁要求 Codex 自行写盘，直接传 `--save-result <目标路径>`（仅 `exit=0` 且非空时原子写入并回显 `saved_result=`）。Code Review 必读真实 `git diff` 与源码，不依赖转述。
 3. **热会话续接与隔离**：同任务增量追问/复审传 `--resume <session_id>`（禁与 `--worktree` 混用，且**严禁复用编码会话充当独立验收审官**）；验收独立 worktree 直接传 `--cwd "$worktree_dir"`。非 Git 目录自动补 `--skip-git-repo-check`。
 
 ## 快捷路由与委派契约
 
-- **测试用例生成（`$gen-test-case`）**：固定 `--skip-java-hook`（只读代码仓），严禁手写压缩条数或强制 1:1 压扁为粗粒度方案编号；可执行矩阵强制纯数字 `TC-<digits>` 编号，域/模块放独立列。
+- **测试用例生成（`$gen-test-case`）**：固定 `--skip-repo-hook`（只读代码仓），严禁手写压缩条数或强制 1:1 压扁为粗粒度方案编号；可执行矩阵强制纯数字 `TC-<digits>` 编号，域/模块放独立列。
 - **三段测试交接与并发底线**：连续委派「`$gen-test-case` → L1 → L2」时，沿用同一 `<test_dir_root>/<deliverable_id>/` 目录（严禁污染 Git 工作区）透传 `context-pack.md`、`matrix.md`、非易失 `matrix.baseline.md`、Surefire 目录与飞书用例 URL；并行 L1/L2 前先过 0-Token 预检（阻塞直接回报）；**同工作目录禁并行多个 `mvn`，共享测试容器跨 worktree 必须串行**。
 - **部署与 L2 放行判据**：不在本技能重复定义，统一以仓库 `AGENTS.md`、项目测试适配器及 `/flow` 交付契约（`flow/references/delivery-contract.md` §4）为唯一事实源。
-- **上线文档与发版前置核查**：固定 `--skip-java-hook`、严格只读；多仓库联动需求同时传入额外仓库路径合并盘点。
+- **上线文档与发版前置核查**：固定 `--skip-repo-hook`、严格只读；多仓库联动需求同时传入额外仓库路径合并盘点。
 
 ## 等待与回收
 

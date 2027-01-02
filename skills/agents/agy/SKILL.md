@@ -35,17 +35,17 @@ DELEGATION_PROMPT
 1. **热会话续接（强烈推荐，避免重复冷启）**：
    - 首轮调用成功后，脚本会输出 `conversation_id=<uuid>`。
    - 同一模块/同一任务的**审查修复、追问、补改**，必须传 `--conversation <uuid>` 续接原会话复用热缓存，只给增量问题清单和精确文件路径，不要重开冷会话。
-2. **模式与 Java Quality Hook 控制**：
-   - 只读任务用 `--mode plan`（脚本会自动注入 `SKIP_JAVA_QUALITY_HOOK=1`，避免被工作区其他人的 Java 改动误拦）。
+2. **模式与仓库质量 Hook 控制**：
+   - 只读任务用 `--mode plan`（脚本会自动注入 `SKIP_REPO_QUALITY_HOOK=1` 与 `SKIP_JAVA_QUALITY_HOOK=1`，避免被工作区他人的改动误拦）。
    - 改文件任务用 `--mode accept-edits`（不要使用 `auto`，除非用户明确要求）；未显式传 `--mode` 时，传 `--worktree` 会自动默认 `accept-edits`，传 `--conversation` 会自动继承该会话上次记录的模式，其余场景默认安全 `plan`。
-   - 改非 Java 文件（如脚本/文档/前端）或共享工作区局部修改时，可显式传 `--skip-java-hook` 或 `--hook-files <路径1,路径2>` 限定检查范围。
+   - 改文档/脚本/无质量 Hook 覆盖的文件或共享工作区局部修改时，可显式传 `--skip-repo-hook`（`--skip-java-hook` 为兼容别名，强制开启用 `--enable-repo-hook`）或 `--hook-files <路径1,路径2>` 限定检查范围。
 3. **无感临时 Worktree 隔离（并行编码必用）**：
    - 当需要与其他任务并行改代码或边写边验时，传 `--worktree <批次名>`（可配合 `--base-ref HEAD`）。
    - 脚本会自动在临时目录创建隔离 worktree 并输出 `worktree_dir=` 与 `worktree_branch=`；后续 `/gpt` 验收直接 `--cwd "$worktree_dir"`，全部通过后用 `~/.agents/skills/orchestrator/scripts/worktree.sh land` 合回当前分支并自动清理。
 4. **长交接与精简输出（防主控上下文膨胀）**：
    - 交接内容很长时先写盘再用 `--prompt-file <绝对路径>`（脚本对 >3500B 的提示词自动改用文件路径引导，不触及命令行长度限制）；需要把只读输出直接落盘时传 `--save-result <目标路径>`（仅 `exit=0` 且非空时原子写入并回显 `saved_result=`）。
    - 编码类任务应在交接指令末尾约束：**详细文件变更清单、说明与日志写入指定文件（如 `$out_dir/summary.md`），向主控仅返回精炼执行摘要**（结论、改动与最小模块验证范围、关键风险/阻塞项及产物路径，禁贴大段全文或日志）。
-   - 涉及 Java 编码时，允许 `/agy` 交卷前对**仅改动到的最小叶子模块**跑一次 `-Dmaven.test.skip=true compile` 消灭低级编译错，避免拖到下一轮验收返工。
+   - 涉及编译型语言（如 Java）编码时，允许 `/agy` 交卷前对**仅改动到的最小叶子模块**跑一次快速编译（如 `-Dmaven.test.skip=true compile`）消灭低级编译错，避免拖到下一轮验收返工。
 5. **其他规则**：
    - 用带引号的 heredoc（`<<'DELEGATION_PROMPT'`）传交接指令，避免 shell 展开。
    - 不要加 `--disable-slash-commands`（会导致 `--mode plan` 只读保护失效）。

@@ -19,8 +19,8 @@ argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>
 ## 定位边界与铁律
 
 - **职责与零耦合**：100% 独立可单跑、严禁读写飞书台账；编码拆批由 `/orchestrator` 独占；被 `/flow` 托管时仅按契约执行指定范围终审，不自行决定是否调用。
-- **Reviewer 每轮必开新**：双审严禁传 `--conversation` / `--resume`，每轮全新只读（`agy --mode plan` ∥ `gpt --sandbox read-only`，自动注 `SKIP_JAVA_QUALITY_HOOK=1`）。
-- **默认跳过噪音**：测试文件（`src/test/**`、`*Test.java`、`*_test.*`、`*.spec.*`）、`R100` 纯重命名及二进制/锁文件默认 0-Token 跳过；核查事务/Lua/索引测试保真度时按需点查，或显式传 `--include-tests`。
+- **Reviewer 每轮必开新**：双审严禁传 `--conversation` / `--resume`，每轮全新只读（`agy --mode plan` ∥ `gpt --sandbox read-only`，自动透传 `--skip-repo-hook` / `SKIP_REPO_QUALITY_HOOK=1`，兼容 `SKIP_JAVA_QUALITY_HOOK=1`）。
+- **默认跳过噪音**：测试文件（如 `src/test/**`、`*Test.java`、`*_test.*`、`*.spec.*`、`*_test.cc` 或仓配置 `test_paths`）、`R100` 纯重命名及二进制/锁文件默认 0-Token 跳过；核查事务/Lua/索引/并发/内存等测试保真度时按需点查，或显式传 `--include-tests`。
 - **防补丁螺旋**：R2+ 仅审上轮修复的精确增量 Diff 并附精简 `ledger.md`（禁重提 `WONT_FIX` / `ASK_HUMAN`，禁发散新 `P2`）。
 - **严禁擅自提交**：除非用户或外层 `/flow` 明确要求，禁止 `git commit` / `git push`。
 - **后台兜底**：仅用户显式要求脱离当前窗口后台跑时，回退独立 CLI `~/.local/bin/review-loop`。
@@ -43,7 +43,7 @@ argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>
 
 ### R1 大 Diff 分层漏斗（`is_large_diff == true`）
 
-1. **Tier 1 / Tier 2 分层**（涉外部契约/序列化/状态枚举须人工提级为 Tier 1）：`tier1_chunks` 走 `agy`（`gemini-4-neon-high`）∥ `gpt` 双审精审；`tier2_chunks`（纯 DTO/VO/Entity/Enum/Converter）仅派 1 次单模型轻审（`gemini-4-neon-high`）快扫硬规范。
+1. **Tier 1 / Tier 2 分层**（涉外部契约/序列化/状态枚举须人工提级为 Tier 1）：`tier1_chunks` 走 `agy`（`gemini-4-neon-high`）∥ `gpt` 双审精审；`tier2_chunks`（纯数据结构/样板层，如 DTO/VO/Entity/Enum/Converter/生成的 Schema·类型定义）仅派 1 次单模型轻审（`gemini-4-neon-high`）快扫硬规范。
 2. **跨片契约**：已有 `--spec` 直接引用章节，不另造 `contract-brief.md`；仅无 `--spec` 或跨片新增契约差异时补精简 `<out_dir>/contract-brief.md`。
 3. **分波次推进**：按依赖顺序（契约/数据/消费 → 核心编排）分波次回收并去重写入 `ledger.md`，防主控窗口撑爆。
 
@@ -79,7 +79,7 @@ argument-hint: "[--rounds 1..5] [--base <ref>] [--committed-only] [--spec <path>
    pre_fix_tree=$(python3 "$HELPER" snapshot | python3 -c "import json,sys; print(json.load(sys.stdin)['tree'])")
    ```
 2. **定向修复**：按上下文与隔离需求由主控直修或派 `/agy --mode accept-edits`（默认 `gemini-4-neon-high`，传批准清单、`DO_NOT_TOUCH` 及 `--hook-files`）；`--check-cmd` 失败允许 Fixer `--conversation` 热续接，下轮 Reviewer 仍强制新开。
-3. **编译/门禁校验**：如提供 `--check-cmd`（或改动 Java 生产代码需跑最小模块 `test-compile` / `dev-hooks`），执行并将日志落盘 `<out_dir>/check-r<N>.log`。重试仍失败 → 保留 `<out_dir>`、输出 `pre_fix_tree` 回滚提示并终止（`FUSE` / `BLOCKED`）。
+3. **编译/门禁校验**：如提供 `--check-cmd`（或仓库约定的最小构测/门禁，如 Java 最小模块 `test-compile` / `dev-hooks`、Go `go test -race`、C++ `cmake/ctest`、Web `typecheck/build`、Python `pytest`），执行并将日志落盘 `<out_dir>/check-r<N>.log`。重试仍失败 → 保留 `<out_dir>`、输出 `pre_fix_tree` 回滚提示并终止（`FUSE` / `BLOCKED`）。
 4. **精确增量与漏修门禁**：
    ```bash
    python3 "$HELPER" delta --pre "$pre_fix_tree" \

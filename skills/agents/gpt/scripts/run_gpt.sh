@@ -5,7 +5,7 @@ set -euo pipefail
 # Features:
 # - Extracts session_id and tokens_used from stderr.log for resume and cost tracking.
 # - Supports --resume <session_id> via `codex exec resume` (rejects mixing with new --worktree).
-# - Auto-skips Java Quality Hook in read-only sandbox; cleanly unsets inherited hook env vars.
+# - Auto-skips repo/Java Quality Hook in read-only sandbox; cleanly unsets inherited hook env vars.
 # - Supports --worktree <name> for ephemeral git worktree isolation (Option 3.B).
 # - Records lightweight metrics to ${ORCH_METRICS_DB:-$HOME/.local/share/agent-orch/metrics.sqlite} and trims bulky logs on clean success.
 
@@ -50,10 +50,10 @@ Options:
   --prompt-file <path>      File containing delegation prompt
   --timeout <duration>      Wall-clock timeout e.g. 20m, 1800s (default: ${GPT_DEFAULT_TIMEOUT:-2h}; pass 0/none to disable)
   --idle-timeout <duration> Idle watchdog timeout when no output grows (default: ${GPT_IDLE_TIMEOUT:-15m}; pass 0/none to disable)
-  --skip-java-hook          Disable Java Quality Hook (required for read-only / non-Java / review-only tasks)
-  --enable-java-hook        Force-enable Java Quality Hook
-  --hook-files <paths>      Comma/colon-separated Java files or dir prefixes to scope hook checks
-  --hook-files-file <file>  File listing scoped Java paths (one per line)
+  --skip-repo-hook          Disable repo quality hook (required for read-only / non-code / review-only tasks; alias: --skip-java-hook)
+  --enable-repo-hook        Force-enable repo quality hook (alias: --enable-java-hook)
+  --hook-files <paths>      Comma/colon-separated file paths or dir prefixes to scope hook checks
+  --hook-files-file <file>  File listing scoped paths (one per line)
   --ephemeral               Pass --ephemeral to codex exec
   --skip-git-repo-check     Pass --skip-git-repo-check to codex exec (auto-enabled outside git repos)
   --worktree <name>         Create and run inside an ephemeral git worktree (Option 3.B)
@@ -88,8 +88,8 @@ while [[ $# -gt 0 ]]; do
     --prompt-file) require_arg "$1" "$#"; prompt_file="$2"; shift 2 ;;
     --timeout) require_arg "$1" "$#"; timeout_val="$2"; shift 2 ;;
     --idle-timeout) require_arg "$1" "$#"; idle_timeout_val="$2"; shift 2 ;;
-    --skip-java-hook) skip_hook="1"; shift ;;
-    --enable-java-hook) skip_hook="0"; shift ;;
+    --skip-repo-hook|--skip-java-hook) skip_hook="1"; shift ;;
+    --enable-repo-hook|--enable-java-hook) skip_hook="0"; shift ;;
     --hook-files) require_arg "$1" "$#"; hook_files="$2"; shift 2 ;;
     --hook-files-file) require_arg "$1" "$#"; hook_files_file="$2"; shift 2 ;;
     --ephemeral) ephemeral="1"; shift ;;
@@ -204,7 +204,7 @@ if [[ -n "$worktree_name" ]]; then
   run_cwd="$worktree_dir"
 fi
 
-# Auto-enable --skip-git-repo-check (and auto-skip Java hook) when cwd is outside any Git repository.
+# Auto-enable --skip-git-repo-check (and auto-skip repo/Java hook) when cwd is outside any Git repository.
 if ! git -C "$run_cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   skip_git_check="1"
   if [[ "$skip_hook" == "auto" ]]; then
@@ -228,10 +228,10 @@ if [[ "$skip_hook" == "auto" ]]; then
   fi
 fi
 
-# Always reset inherited Java Hook env vars before applying explicit flags,
+# Always reset inherited repo/Java Hook env vars before applying explicit flags,
 # and suppress global Caveman SessionStart style injection in headless delegation runs.
-env_args=(-u SKIP_JAVA_QUALITY_HOOK -u JAVA_QUALITY_HOOK_FILES -u JAVA_QUALITY_HOOK_FILES_FILE CAVEMAN_DEFAULT_MODE="${GPT_CAVEMAN_MODE:-off}")
-[[ "$skip_hook" == "1" ]] && env_args+=(SKIP_JAVA_QUALITY_HOOK=1)
+env_args=(-u SKIP_REPO_QUALITY_HOOK -u SKIP_JAVA_QUALITY_HOOK -u JAVA_QUALITY_HOOK_FILES -u JAVA_QUALITY_HOOK_FILES_FILE CAVEMAN_DEFAULT_MODE="${GPT_CAVEMAN_MODE:-off}")
+[[ "$skip_hook" == "1" ]] && env_args+=(SKIP_REPO_QUALITY_HOOK=1 SKIP_JAVA_QUALITY_HOOK=1)
 [[ -n "$hook_files" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES="$hook_files")
 [[ -n "$hook_files_file" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES_FILE="$hook_files_file")
 

@@ -341,6 +341,50 @@ class TestRunAgyHardening(unittest.TestCase):
             rec2 = args_log.read_text(encoding="utf-8").splitlines()
             self.assertNotIn("--print-timeout", rec2)
 
+    def test_repo_hook_flags_match_legacy_java_hook_flags(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-agy-hook-") as td:
+            tmp = Path(td)
+            env_dump = tmp / "env.json"
+            _make_executable(
+                tmp / "agy",
+                "#!/usr/bin/env python3\n"
+                "import json, os\n"
+                f"open({str(env_dump)!r}, 'w', encoding='utf-8').write(json.dumps({{\n"
+                "    'repo': os.environ.get('SKIP_REPO_QUALITY_HOOK'),\n"
+                "    'java': os.environ.get('SKIP_JAVA_QUALITY_HOOK'),\n"
+                "}))\n"
+                "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c-hook', 'status': 'SUCCESS', 'response': 'OK'}}))\n",
+            )
+            # Pre-seed both env vars to verify clean unsetting when hook stays enabled.
+            env = self._base_env(tmp, tmp / "m.sqlite")
+            env["SKIP_REPO_QUALITY_HOOK"] = "1"
+            env["SKIP_JAVA_QUALITY_HOOK"] = "1"
+
+            cases = [
+                ("accept-default", ["--mode", "accept-edits"], False),
+                ("accept-skip-repo", ["--mode", "accept-edits", "--skip-repo-hook"], True),
+                ("accept-skip-java", ["--mode", "accept-edits", "--skip-java-hook"], True),
+                ("plan-default", ["--mode", "plan"], True),
+                ("plan-enable-repo", ["--mode", "plan", "--enable-repo-hook"], False),
+                ("plan-enable-java", ["--mode", "plan", "--enable-java-hook"], False),
+            ]
+            for name, flags, expect_skip in cases:
+                out_dir = tmp / f"out-{name}"
+                proc = subprocess.run(
+                    [str(RUN_AGY), *flags, "--cwd", str(tmp), "--out-dir", str(out_dir)],
+                    input="hook check",
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, f"{name}: {proc.stderr}")
+                captured = json.loads(env_dump.read_text(encoding="utf-8"))
+                expected_val = "1" if expect_skip else None
+                self.assertEqual(captured, {"repo": expected_val, "java": expected_val}, name)
+                meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["skip_java_hook"], expect_skip, name)
+
 
 class TestRunGptHardening(unittest.TestCase):
     def _base_env(self, mock_bin: Path, db_path: Path, ledger_path: Path) -> dict[str, str]:
@@ -577,6 +621,55 @@ class TestRunGptHardening(unittest.TestCase):
             self.assertNotEqual(kv_ok.get("result_file"), kv_fail.get("result_file"))
             self.assertEqual(Path(kv_ok["result_file"]).read_text(encoding="utf-8").strip(), "PASS_PAYLOAD")
             self.assertEqual(Path(kv_fail["result_file"]).read_text(encoding="utf-8"), "")
+
+    def test_repo_hook_flags_match_legacy_java_hook_flags(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-gpt-hook-") as td:
+            tmp = Path(td)
+            repo_dir = tmp / "repo"
+            repo_dir.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
+            env_dump = tmp / "env.json"
+            _make_executable(
+                tmp / "codex",
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "out_p = args[args.index('--output-last-message') + 1]\n"
+                f"open({str(env_dump)!r}, 'w', encoding='utf-8').write(json.dumps({{\n"
+                "    'repo': os.environ.get('SKIP_REPO_QUALITY_HOOK'),\n"
+                "    'java': os.environ.get('SKIP_JAVA_QUALITY_HOOK'),\n"
+                "}))\n"
+                "open(out_p, 'w', encoding='utf-8').write('OK\\n')\n",
+            )
+            # Pre-seed both env vars to verify clean unsetting when hook stays enabled.
+            env = self._base_env(tmp, tmp / "m.sqlite", tmp / "ledger.tsv")
+            env["SKIP_REPO_QUALITY_HOOK"] = "1"
+            env["SKIP_JAVA_QUALITY_HOOK"] = "1"
+
+            cases = [
+                ("write-default", ["--sandbox", "danger-full-access"], False),
+                ("write-skip-repo", ["--sandbox", "danger-full-access", "--skip-repo-hook"], True),
+                ("write-skip-java", ["--sandbox", "danger-full-access", "--skip-java-hook"], True),
+                ("ro-default", ["--sandbox", "read-only"], True),
+                ("ro-enable-repo", ["--sandbox", "read-only", "--enable-repo-hook"], False),
+                ("ro-enable-java", ["--sandbox", "read-only", "--enable-java-hook"], False),
+            ]
+            for name, flags, expect_skip in cases:
+                out_dir = tmp / f"out-{name}"
+                proc = subprocess.run(
+                    [str(RUN_GPT), *flags, "--cwd", str(repo_dir), "--out-dir", str(out_dir)],
+                    input="hook check",
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, f"{name}: {proc.stderr}")
+                captured = json.loads(env_dump.read_text(encoding="utf-8"))
+                expected_val = "1" if expect_skip else None
+                self.assertEqual(captured, {"repo": expected_val, "java": expected_val}, name)
+                meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["skip_java_hook"], expect_skip, name)
 
 
 class TestReviewLoopAdaptersHardening(unittest.TestCase):

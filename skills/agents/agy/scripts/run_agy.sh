@@ -6,7 +6,7 @@ set -euo pipefail
 # - Uses --output-format stream-json to extract conversation_id (even on mid-run timeout), response text, and usage stats.
 # - Guards against multi-hour silent hangs with a process-group idle watchdog (default AGY_IDLE_TIMEOUT=45m).
 # - Supports --conversation <id> for hot-session reuse (rejects mixing with new --worktree).
-# - Auto-skips Java Quality Hook in plan mode; cleanly unsets inherited hook env vars.
+# - Auto-skips repo/Java Quality Hook in plan mode; cleanly unsets inherited hook env vars.
 # - Supports --worktree <name> for zero-friction ephemeral git worktree isolation (Option 3.B).
 # - Records lightweight metrics to ${ORCH_METRICS_DB:-$HOME/.local/share/agent-orch/metrics.sqlite} and trims bulky raw logs on clean success.
 
@@ -45,10 +45,10 @@ Options:
   --prompt-file <path>      File containing delegation prompt
   --timeout <duration>      Wall-clock --print-timeout limit (default: ${AGY_DEFAULT_TIMEOUT:-3h}; pass 0/none to disable)
   --idle-timeout <duration> Idle watchdog limit when no stream-json/stderr activity occurs (default: ${AGY_IDLE_TIMEOUT:-45m}; pass 0/none to disable)
-  --skip-java-hook          Disable Java Quality Hook for this run (default on in plan mode)
-  --enable-java-hook        Force-enable Java Quality Hook for this run
-  --hook-files <paths>      Comma/colon-separated Java files or dir prefixes to scope hook checks
-  --hook-files-file <file>  File listing scoped Java paths (one per line)
+  --skip-repo-hook          Disable repo quality hook for this run (default on in plan mode; alias: --skip-java-hook)
+  --enable-repo-hook        Force-enable repo quality hook for this run (alias: --enable-java-hook)
+  --hook-files <paths>      Comma/colon-separated file paths or dir prefixes to scope hook checks
+  --hook-files-file <file>  File listing scoped paths (one per line)
   --worktree <name>         Create and run inside an ephemeral git worktree (Option 3.B)
   --base-ref <ref>          Base git ref for --worktree (default: HEAD)
   --keep-logs               Keep raw.json and stderr.log even on success
@@ -78,8 +78,8 @@ while [[ $# -gt 0 ]]; do
     --prompt-file) require_arg "$1" "$#"; prompt_file="$2"; shift 2 ;;
     --timeout) require_arg "$1" "$#"; timeout_val="$2"; shift 2 ;;
     --idle-timeout) require_arg "$1" "$#"; idle_timeout_val="$2"; shift 2 ;;
-    --skip-java-hook) skip_hook="1"; shift ;;
-    --enable-java-hook) skip_hook="0"; shift ;;
+    --skip-repo-hook|--skip-java-hook) skip_hook="1"; shift ;;
+    --enable-repo-hook|--enable-java-hook) skip_hook="0"; shift ;;
     --hook-files) require_arg "$1" "$#"; hook_files="$2"; shift 2 ;;
     --hook-files-file) require_arg "$1" "$#"; hook_files_file="$2"; shift 2 ;;
     --worktree) require_arg "$1" "$#"; worktree_name="$2"; shift 2 ;;
@@ -257,7 +257,7 @@ PY
   fi
 fi
 
-# Auto-skip Java quality hook in plan (read-only) mode unless explicitly enabled.
+# Auto-skip repo/Java quality hook in plan (read-only) mode unless explicitly enabled.
 if [[ "$skip_hook" == "auto" ]]; then
   if [[ "$mode" == "plan" ]]; then
     skip_hook="1"
@@ -283,9 +283,9 @@ if [[ -n "$timeout_go" ]]; then
   extra_args+=(--print-timeout "$timeout_go")
 fi
 
-# Always reset inherited Java Hook env vars before applying explicit flags.
-env_args=(-u SKIP_JAVA_QUALITY_HOOK -u JAVA_QUALITY_HOOK_FILES -u JAVA_QUALITY_HOOK_FILES_FILE)
-[[ "$skip_hook" == "1" ]] && env_args+=(SKIP_JAVA_QUALITY_HOOK=1)
+# Always reset inherited repo/Java Hook env vars before applying explicit flags.
+env_args=(-u SKIP_REPO_QUALITY_HOOK -u SKIP_JAVA_QUALITY_HOOK -u JAVA_QUALITY_HOOK_FILES -u JAVA_QUALITY_HOOK_FILES_FILE)
+[[ "$skip_hook" == "1" ]] && env_args+=(SKIP_REPO_QUALITY_HOOK=1 SKIP_JAVA_QUALITY_HOOK=1)
 [[ -n "$hook_files" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES="$hook_files")
 [[ -n "$hook_files_file" ]] && env_args+=(JAVA_QUALITY_HOOK_FILES_FILE="$hook_files_file")
 
