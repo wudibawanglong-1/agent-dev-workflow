@@ -54,7 +54,7 @@ metadata:
 适配器优先取 `feishu.json` `adapters`，缺省回退本地快捷路由。`/flow deliver` 充当极薄外层控制器（拉起子会话统一带 `FLOW_DELIVERABLE_ID=<deliverable_id>` 无感归集进程树遥测），自适应拆批与安全边界换窗交 `orchestrator` 决策（编码接力棒默认用 `run_agy.sh --model gemini-4-carbon-high --mode accept-edits` 做强主控、其下 `coder`/`fixer` 保持默认 `gemini-4-neon-high`；清晰任务单窗跑完，仅在安全边界换窗时串行拉新窗，见 `references/delivery-contract.md`）：
 
 1. **分支与基线就绪**：确保干净特性分支/worktree 就绪，核验仓库、分支、`impl_ref` 与 Git 祖先关系，用 `flow_feishu.py patch <deliverable_id> --repo <repo> --branch <branch> --feature-sha <sha>` 按仓局部合并 `targets`（区分 `feature`/`verified`/`deploy` 三 SHA，免手拼整列互踩）。**不把 `baseline.md` 全卷复制进 `<orch_dir>`**（仅冻结 `impl.md`；`baseline.md` 与 `pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索，缺失时按需重核不重跑设计）。
-2. **编码接力循环（`orchestrator` 自适应换窗）**：显式传 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md`（**阻塞编码未决项 == 0** 且范围清晰时免 Plan 确认）及恢复理由/拍板（**由 `orchestrator` 独占更新 `STATE.md`**，外层不直写检查点）。**`/flow` 托管时，通知 `orchestrator` 保留全量构测、整 diff 终审决策权留给收尾交付**。恢复时区分 `STATE.md` 编码完成 SHA 与 `feature_sha`：相等则短路跳过编码；前者是后者祖先时核对增量是否属已确认收尾变更，禁盲目重跑编码。每次 `run_agy.sh` 返回后**严格按序路由**：
+2. **编码接力循环（`orchestrator` 自适应换窗）**：显式传 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md`（**阻塞编码未决项 == 0** 且范围清晰时免 Plan 确认）及恢复理由/拍板（**由 `orchestrator` 独占更新 `STATE.md`**，外层不直写检查点）。**`/flow` 托管时，通知 `orchestrator` 保留全量构测、整 diff 终审决策权留给收尾交付**。每次干净退出时保留最近一次未触发换窗压力的 `orchestrator` `conversation_id`（位于 `<orch_dir>/relays/*/meta.json`），供棒 C 发现服务端 Bug 时优先热续接回原 `orchestrator` 裁决修复。恢复时区分 `STATE.md` 编码完成 SHA 与 `feature_sha`：相等则短路跳过编码；前者是后者祖先时核对增量是否属已确认收尾变更，禁盲目重跑编码。每次 `run_agy.sh` 返回后**严格按序路由**：
    - ① 先跑 `python3 ~/.agents/skills/flow/scripts/check_relay.py --meta <meta.json> --state <orch_dir>/STATE.md --relay-id <relay_id> --repo <repo> --prev-head <prev_head>` 核对布尔事实（`wrapper_ok`、`stale_continue`、`safe_to_trust_state`、`head_advanced`、`dirty_files_count`），并确认无存活旧写入者（`worktree.sh list` 不能单独证明退出；无法确认时停机）；
    - ② 瞬态失败在可安全重放且现场干净后做有限重试；配额耗尽或其他非瞬态 `exit != 0` 立即 `BLOCKED` 停机（**严禁**落入过期 `CONTINUE`；新写 `FUSE`/`BLOCKED` 正常停机）；
    - ③ 仅当 `STATE.md` 存在、`checkpoint: FINAL` 匹配当前 `relay_id` 且有实质进展时才接受 `CONTINUE`（拉新窗）或 `DONE`（进收尾）；无新增信息且重复动作即 `BLOCKED`；
@@ -66,7 +66,15 @@ metadata:
    - **棒 B｜文档/用例并发 + L1 本地集成验证**：
      - 先调 `flow_feishu.py find-child <workspace_url> "<title>"` 查子节点（存在则复用；若本地 `matrix.md` 缺失但飞书用例文档已存在，先 `docs +fetch` 回拉还原），并发派发 `adapters.release_doc_skill` 与 `adapters.qa_cases_skill`（默认 `gen-test-case`，固定 `--skip-java-hook`，首次校验通过按 `delivery-contract.md` §5 固化非易失 `matrix.baseline.md`；`release-doc` 实证阻塞上线项时置顶汇报并以 `--add-release-blocker` 落账）；
      - 基于 `context-pack.md`（若配 `adapters.context_pack_cmd` 先生成）与 `matrix.md` 在干净工作区/隔离 worktree 跑 `adapters.l1_skill`；若缺口补齐改了测试代码，**重跑检查 + commit/push 刷 `--feature-sha <sha> --verified-sha "" --deploy-sha ""` 并重跑 0-Token `context-pack`**；通过后写 `patch --repo <repo> --verified-sha <sha>`。
-   - **棒 C｜测试环境部署与 L2 黑盒终验（纯验证棒，固定 `--skip-java-hook`）**：按 [`references/delivery-contract.md`](references/delivery-contract.md) §4 完成 `deploy_test` / `verify-rollout`（写 `patch --repo <repo> --deploy-sha <sha>`）→ 跑 0-Token `adapters.preflight_cmd` → 跑 `adapters.l2_skill` → 以 §4 唯一放行判据（部署校验 + `matrix_report_cmd --require-pass`）判定 `PASS`。
+   - **棒 C｜测试前置、自动部署、L2 终验与有界修复闭环**（按 [`references/delivery-contract.md`](references/delivery-contract.md) §4 幂等推进，已过步骤按外部证据短路）：
+     1. **C1｜Test Prep（执行《上线文档（test）》发版前项）**：若存在发版前可执行项，派 `/gpt`（固定 `--skip-java-hook`，硬锁 `env=test`）先只读核对现状并幂等跳过已存在项，自动执行 `test` Nacos 新增/修改（如关态预置）及 `test` Mongo/MySQL 建索引与幂等 DML；遇删库/删表/删索引、生产风险或无权限外部控制台（如 Shenyu）立即停机落账。
+     2. **C2｜Merge & Wait Rollout（`glab-mr` 自动部署与滚动等待）**：调 `adapters.deploy_test_cmd submit --provider glab-mr`（合并前自动快照各目标服务 VMP 旧镜像 tag、推特性分支至 `gitlab` remote、创建/复用并自动合入 `feature -> test` MR 触发 Jenkins 自动构建，**严禁将 `test` 反向合回特性分支**）；再调 `wait-rollout --submission-id <id> --out <rollout.json>` 轮询 VMP/TLS 直到全部目标服务切换到新 tag、旧 Pod 全退、全 Ready 且启动日志命中，落盘兼容 `verdict` 的 `rollout.json` 并刷 `patch --repo <repo> --deploy-sha <deploy_sha>`。`glab` 鉴权失效（401）、MR 合并冲突或滚动超时立即 `BLOCKED` 停机，不消耗修复配额。
+     3. **C3｜Post-Deploy（按需发布后配置生效）**：若《上线文档（test）》含旧副本全退后的开关热更（如 `enabled: true`），在 `wait-rollout` 通过后派 `/gpt`（`--skip-java-hook`）热更并回读校验。
+     4. **C4｜L2 黑盒终验与门禁**：跑 0-Token `adapters.preflight_cmd` → 派 `/gpt`（`--skip-java-hook`）跑 `adapters.l2_skill` → 调测试终审门禁 `verdict`（必传 `--deploy-state <rollout.json>`、`--leak-scan`、有非易失 `matrix.baseline.md` 时必传 `--baseline-matrix`）与 §4 放行判据；退出码 `0` 即进入第 4 步提测落账。
+     5. **C5｜L2 失败三路回流闭环（最多 2 轮防死循环）**：仅 L2 脚本/测试数据问题在 L2 内自修重跑；疑似服务端代码 Bug 时，优先热续接上一次干净完成的 `orchestrator` 会话（`FLOW_STAGE="l2-fix"`，`run_agy.sh --conversation <last_orch_id> --mode accept-edits`；无可用会话或触发换窗压力时在同 `<orch_dir>` 新起 `run_agy.sh --model gemini-4-carbon-high --mode accept-edits` 接力），喂入 `verdict.json`、`l2-verify-report.md` 与失败 `TC-*` 由 `orchestrator` 做三路裁决：
+        - **真服务端 Bug**：`orchestrator` 走隔离 worktree `/agy` 修复 → 独立 `/gpt` 复审 → `worktree.sh land` → L0 构测与受影响 L1 回归 → commit/push；外层刷新 `--feature-sha <sha> --verified-sha <sha> --deploy-sha ""` 后自动回到 **C2** 重合 `gitlab/test`、等新 rollout 并复验 L2（外层 `L2 → orchestrator` 闭环上限 **2 轮**，超限即 `FUSE` 停机；免重跑全量 `review-loop`）；
+        - **`NO_CODE_CHANGE`**（裁决为脚本/环境/脏数据误报）：不改代码不重部署，带回证据退回 C4 修正 L2 脚本后重跑；
+        - **`FUSE`**（触及已封板契约/范围冲突）：立即停机落账交人工拍板。
 4. **提测落账与旁路度量**：**仅在**测试环境部署核验且最新 `matrix-report --require-pass` 全 PASS 后，调 `flow_feishu.py patch <deliverable_id> --status TESTING [--repo <repo> --deploy-sha <sha>] --set-test-date YYYY-MM-DD --clear-exec-blocker`（保持 `提测日期` 只写一次并保留未解 `[上线阻塞]`）；随后旁路执行 `flow_metrics.py sync <deliverable_id> --stage TESTING --best-effort`（热修加 `--inc-hotfix`，失败仅告警**禁回退或阻塞主交付**）。重跑 L2 变化后须同步刷新 `targets` + `blocker` + 状态（禁半写）。
 
 ### 2.3 四类精确停机条件
@@ -77,8 +85,8 @@ metadata:
 |---|---|---|
 | **1. 决策熔断｜契约/范围冲突** | 需修改已封板 `impl` 的外部契约、DB Schema、业务规则或分期拆分 | 停止编码/修复，呈交冲突点等用户拍板并同步更新 `impl_ref` |
 | **2. 决策熔断｜修复不收敛** | 编码/终审执行器判定修复不收敛（预算归属各自技能） | 保留现场与报告路径，交用户裁决 |
-| **3. 决策熔断｜高危/生产变更** | 任何**未授权的 `prod` 变更**，或需人工介入的配置中心/SQL/移动端 UI 操作（已授权只读排查按原权限执行） | 严禁越权代执行，列明精确人工步骤 |
-| **4. 执行阻塞（`BLOCKED`）** | 缺鉴权/Scope、测试环境未部署、共享测试账号被占、关键用例 `BLOCKED` | 干净暂停/跳过，**绝不消耗代码修复配额**，也不伪装成架构决策 |
+| **3. 决策熔断｜高危/生产变更** | 任何**未授权的 `prod` 变更**；`test` 环境高危不可逆操作（删库/删表/删索引/全量清数据）或无自动化权限的外部控制台/移动端 UI 操作（已核准《上线文档（test）》内的 `test` Nacos 增改、建索引与幂等 DML 默认自动放行） | 严禁越权代执行，列明精确人工步骤 |
+| **4. 执行阻塞（`BLOCKED`）** | 缺鉴权/Scope（含 `glab` 401）、`test` MR 合并冲突、测试环境未部署或滚动超时、共享测试账号被占、关键用例 `BLOCKED` | 干净暂停/跳过，**绝不消耗代码修复配额**，也不伪装成架构决策 |
 
 ---
 

@@ -92,15 +92,16 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 - **Inputs**：`deliverable_id`、`sources`（PRD / `impl_ref`）、`targets`（repo/branch/SHA）、`constraints`（不可越界约束）、`artifacts`（如 `<test_dir_root>/<deliverable_id>/{context-pack.md,matrix.md}`）。
 - **Outputs**：结论枚举 `PASS | FAIL | FUSE | BLOCKED | SKIPPED`、已验证 `SHA/image`（审查类附 `code_changed`）、证据链接/报告路径、未闭项清单。
 
-**可插拔 3 动作 `deploy_test` 槽位**（未来 GitLab CI API 或其他 CI 工具直接替换同一 CLI 接口）：
+**可插拔 4 动作 `deploy_test` 槽位**（兼容 `glab-mr` / GitLab API / Coding / `manual`，统一同一 CLI 接口）：
 
 | 子命令 | 契约要求 |
 |---|---|
-| `submit` | 白名单校验目标服务/任务；硬锁定目标分支为 `test`（**严禁直接构建个人特性分支，且严禁将 `test` 反向合回特性分支**）；负责合入 `test` 或校验 `verified_code_sha` 已是 `deploy_sha`（`test` 提交）祖先；硬拒绝任何 `prod` 变更请求 |
-| `status` | 查询并返回当前部署/流水线状态（仅作过程观测，不作为发布完成凭证） |
-| `verify-rollout` | **唯一部署版本判据**：须同时满足 ① `verified_code_sha` 为 `deploy_sha` 祖先且交付内容一致；② 实时运行镜像具备关联 `deploy_sha` 的可追溯构建证据且在线 Pod 全部 Ready、单版本无混跑（单凭构建日期或分支 HEAD 位置不足以放行；允许人工合入/部署后借此证据闭环） |
+| `submit` | 白名单校验目标服务/任务（单批 ≤ 4）；硬锁定目标环境与目标分支为 `test`（**严禁构建个人特性分支、严禁任何 `prod`/`master` 目标，且严禁将 `test` 反向合回特性分支**）；`--provider glab-mr` 自动快照合并前各目标服务当前 VMP 镜像 tag（`baseline_tags`），推送特性分支至 `gitlab` remote，创建/复用 `feature -> test` MR 并带 `--sha <feature_sha>` 自动合入触发 Jenkins 构建，同时拉回 `gitlab/test` 落盘 `deploy_sha` 与 MR 追溯信息（未登录 401 或合并冲突返回退出码 `2` 报阻塞）；其他 provider 校验 `verified_code_sha` 已是远端 `test` 祖先 |
+| `status` | 查询并返回当前部署/流水线或 MR 状态（仅作过程观测，不作为发布完成凭证） |
+| `wait-rollout` | 结合 `submit` 落盘的 `submission_id`（含 `baseline_tags`、`feature_sha`、`deploy_sha`、MR 追溯记录）定时轮询 VMP 与 TLS，等待全部目标服务满足：① 在线 Pod 全 Ready 且单版本无混跑；② 镜像 tag 已变为不同于 `baseline_tags[svc]` 的新版本（支持多服务各自独立递增构建号）；③ TLS `Started` 启动日志命中当前 Ready Pod；通过后输出直接兼容终审门禁 `verdict --deploy-state` 的 `rollout.json` |
+| `verify-rollout` | **单次核验部署版本判据**：支持全局 `--expected-tag <tag>` 或逐服务 `--expected-tag svc=tag`；校验实时运行镜像与在线 Pod 全部 Ready、单版本无混跑，并可配合 `verdict` 核验 `verified_code_sha → deploy_sha` 祖先链与可追溯构建记录 |
 
-> **最终提测 / L2 放行判据（唯一事实源）**：须先通过 `verify-rollout` 实证在线版本，再完成 L2 验证并满足最新 `matrix_report_cmd --require-pass`（存在非易失 `matrix.baseline.md` 时**必传 `--baseline-matrix`**）全过、`UNKNOWN == 0` 且无基线降级/删行，方可认定 `PASS` 并落账 `TESTING`。
+> **最终提测 / L2 放行判据（唯一事实源）**：须先通过 `wait-rollout` / `verify-rollout` 实证在线版本并生成 `<rollout.json>`，再完成 L2 验证并满足终审门禁 `verdict`（内部联动 `matrix_report_cmd --require-pass`、存在非易失 `matrix.baseline.md` 时**必传 `--baseline-matrix`**、`--deploy-state <rollout.json>` 与 `--leak-scan <report.md>`）退出码 `0`、`UNKNOWN == 0` 且无基线降级/删行，方可认定 `PASS` 并落账 `TESTING`。
 
 > **可选 L1 未映射用例缺口补齐**：在 `$gen-test-case` 生成 `matrix.md` 并完成首轮 L1 集成测试后、调用 `matrix_report_cmd` 门禁前，若 `matrix.md` 仍存在未映射到测试方法或证据的 L1 范围 `TC-*` 行，可追加一次定向补齐（补充/绑定对应 L1 自动化测试，或显式注明 `BLOCKED`/`SKIPPED` 客观原因），避免因漏映射导致 `UNKNOWN > 0`；**若补齐修改或新增了测试代码，必须重跑构测并 commit/push，同时刷新 `feature_sha` 后再执行 `deploy_test` / `verify-rollout`**。
 
@@ -126,13 +127,21 @@ FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="review" \
   --cwd "<repo_root>" \
   --prompt-file "<orch_dir>/tail-review-prompt.md"
 
-# 3) Tail-B 文档/用例生成 & Tail-C 测试环境部署/L2 验收棒（默认 gemini-4-neon-high，非编改 Java 固定传 --skip-java-hook）
+# 3) Tail-B 文档/用例生成 & Tail-C 测试前置/部署/L2 验收棒（默认 gemini-4-neon-high，非编改 Java 固定传 --skip-java-hook）
 FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="verify" \
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --mode accept-edits --skip-java-hook \
   --cwd "<repo_root>" \
   --prompt-file "<orch_dir>/tail-verify-prompt.md"
+
+# 4) L2 疑似服务端 Bug 回流修复棒（优先热续接上一次干净退出的 orchestrator 会话；无可用会话或触发换窗时去掉 --conversation 改用 --model gemini-4-carbon-high 同 <orch_dir> 冷接力）
+FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="l2-fix" \
+~/.agents/skills/agy/scripts/run_agy.sh \
+  --conversation "<last_orch_conversation_id>" \
+  --mode accept-edits \
+  --cwd "<repo_root>" \
+  --prompt-file "<orch_dir>/l2-fix-prompt.md"
 ```
 
-- **调用契约**：编码接力传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md` 与人类新拍板（`orchestrator` 独占维护 `STATE.md` 检查点，`baseline.md`/`pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索）；运行期 `matrix.md` 放 `<test_dir_root>/<deliverable_id>/`（兼容项目测试适配器），首次校验通过的只读基线锚点 `matrix.baseline.md` 固化于本地非易失 `~/.local/state/agent-flow/baselines/<deliverable_id>/matrix.baseline.md`（防清 `/tmp` 与防飞书文档被人工改降级）；多仓产物按 repo 隔离，交付级 `matrix.md` 统一分配稳定 `TC-<digits>` ID 防合并碰撞。
+- **调用契约**：编码接力传入 `<orch_dir>`、本次 `relay_id`、冻结 `impl.md` 与人类新拍板（`orchestrator` 独占维护 `STATE.md` 检查点，`baseline.md`/`pre-impl-hazards.md` 留 `/tmp/p2d-*/` 按需检索）；外层记录最近一次干净退出的 `orchestrator` `conversation_id`（取自 `<orch_dir>/relays/*/meta.json`）供 `l2-fix` 优先热续接；运行期 `matrix.md` 放 `<test_dir_root>/<deliverable_id>/`（兼容项目测试适配器），首次校验通过的只读基线锚点 `matrix.baseline.md` 固化于本地非易失 `~/.local/state/agent-flow/baselines/<deliverable_id>/matrix.baseline.md`（防清 `/tmp` 与防飞书文档被人工改降级）；多仓产物按 repo 隔离，交付级 `matrix.md` 统一分配稳定 `TC-<digits>` ID 防合并碰撞。
 - **退出路由与收尾规则**：权威定义见 [`../SKILL.md`](../SKILL.md) §2.2–§2.3，本文件不再重复描述。
