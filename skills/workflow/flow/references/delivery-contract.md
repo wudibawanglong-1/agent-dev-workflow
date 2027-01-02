@@ -80,7 +80,7 @@
 
 - **`"none"` / `null` 显式禁能**：高优先级层中将某适配器设为 `"none"`（大小写不敏感）或 `null` 时，解析结果为 `null` 并记入 `disabled_capabilities`，对应阶段自动标记 `SKIPPED`，防止错误继承全局适配器。
 - **`"human_gate"`（或 `{"mode": "human_gate", ...}`）**：一等人工签收门禁（归入 `human_gate_capabilities`，如真机/手感/外部控制台签收），命中后输出核验清单并按 `BLOCKED` 停机，**绝不消耗代码修复配额**。
-- **`delivery_exit`**：默认 `"TESTING"`（需通过棒 C 部署/终验并写 `提测日期`）；无远程测试环境目标（纯 SDK/本地库/CLI 或产包签收型客户端）可设为 `"VERIFIED"`，通过必跑门禁（棒 A/B 及可选 C2 产包/人工签收）后以 `VERIFIED` 收口（`targets` 可记 `deploy=pkg:<hash>` 或 `na`），**不虚构 `提测日期`**。
+- **`delivery_exit`**：默认 `"TESTING"`（需通过阶段 C 部署/终验并写 `提测日期`）；无远程测试环境目标（纯 SDK/本地库/CLI 或产包签收型客户端）可设为 `"VERIFIED"`，通过必跑门禁（阶段 A/B 及可选 C2 产包/人工签收）后以 `VERIFIED` 收口（`targets` 可记 `deploy=pkg:<hash>` 或 `na`），**不虚构 `提测日期`**。
 - **按需栈手册（禁止全量常驻主上下文）**：`profile_doc` 为 `references/profiles/` 下的相对路径（如 `java-microservice.md`），仅命中当前仓技术栈时按需读取：
   - [`profiles/java-microservice.md`](profiles/java-microservice.md) — Java 微服务（L0/L1 容器、`glab-mr`、`wait-rollout`、测试环境前置配置与 L2 终审细则）
   - [`profiles/game-server.md`](profiles/game-server.md) — Go / C++ 游戏服务端（`-race`/并发协议测试、ASan/UBSan、`shared-build-cache`/`serial` worktree）
@@ -152,16 +152,16 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 
 > **最终提测 / L2 放行判据（唯一事实源）**：远程交付目标须先通过 `wait-rollout` / `verify-rollout` 实证在线版本并生成 `<rollout.json>`，再完成终验并满足门禁 `verdict`（联动 `matrix_report_cmd --require-pass`、有非易失 `matrix.baseline.md` 时**必传 `--baseline-matrix`**、`--deploy-state <rollout.json>` 与 `--leak-scan <report.md>`）退出码 `0`、`UNKNOWN == 0` 且无基线降级/删行，方可认定 `PASS` 并落账 `TESTING`。
 
-> **可选 L1 未映射用例缺口补齐**：首轮本地集成测试后、门禁前若 `matrix.md` 仍有未映射的本地范围 `TC-*` 行，可追加一次定向补齐（补测绑定或标注客观 `BLOCKED`/`SKIPPED`）；**修改测试代码须重跑构测并 commit/push，刷新 `feature_sha` 后再进棒 C**。
+> **可选 L1 未映射用例缺口补齐**：首轮本地集成测试后、门禁前若 `matrix.md` 仍有未映射的本地范围 `TC-*` 行，可追加一次定向补齐（补测绑定或标注客观 `BLOCKED`/`SKIPPED`）；**修改测试代码须重跑构测并 commit/push，刷新 `feature_sha` 后再进阶段 C**。
 
 > **可选事件通知**：若本机已安装 `dev-flywheel`，在达成 `TESTING`/`VERIFIED` 里程碑或命中 `FUSE`/`BLOCKED` 时，可调用 `dev-flywheel notify-event --title "<标题>" --status <ok|warn|error> --deliverable "<deliverable_id>" --body "<摘要>"`。
 
-## 5. 串行多 AGY 自适应接力与分棒收尾调用参考
+## 5. 串行多 AGY 自适应接力与分阶段收尾调用参考
 
-`/flow deliver` 按阶段职责分棒拉起干净子会话，防长链路超时或上下文爆仓：编码期自适应拆批与换窗由 `orchestrator` 决策，`<orch_dir>/STATE.md`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`）为唯一交接契约；收尾期按外部证据（`feature`/`verified`/`deploy` 锚点与门禁报告）幂等短路：
+`/flow deliver` 按阶段职责分段拉起干净子会话，防长链路超时或上下文爆仓：编码期自适应拆批与换窗由 `orchestrator` 决策，`<orch_dir>/STATE.md`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`）为唯一交接契约；收尾期按外部证据（`feature`/`verified`/`deploy` 锚点与门禁报告）幂等短路：
 
 ```bash
-# 1) 编码接力棒（orchestrator 强主控用 gemini-4-carbon-high；其下 coder/fixer 默认 gemini-4-neon-high）
+# 1) 编码阶段（orchestrator 强主控用 gemini-4-carbon-high；其下 coder/fixer 默认 gemini-4-neon-high）
 FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="code" \
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --model gemini-4-carbon-high \
@@ -169,21 +169,21 @@ FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="code" \
   --cwd "<repo_root>" \
   --prompt-file "<orch_dir>/relay-prompt.md"
 
-# 2) Tail-A 整 diff 终审修复棒（默认 gemini-4-neon-high，按仓 Hook 配置或 --hook-files 启用门禁）
+# 2) 阶段 A 整 diff 终审修复（默认 gemini-4-neon-high，按仓 Hook 配置或 --hook-files 启用门禁）
 FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="review" \
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --mode accept-edits \
   --cwd "<repo_root>" \
   --prompt-file "<orch_dir>/tail-review-prompt.md"
 
-# 3) Tail-B 文档/用例 & Tail-C 目标交付/终验棒（非源码修改固定传 --skip-repo-hook，兼容旧别名 --skip-java-hook）
+# 3) 阶段 B 文档/用例 & 阶段 C 目标交付/终验（非源码修改固定传 --skip-repo-hook，兼容旧别名 --skip-java-hook）
 FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="verify" \
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --mode accept-edits --skip-repo-hook \
   --cwd "<repo_root>" \
   --prompt-file "<orch_dir>/tail-verify-prompt.md"
 
-# 4) C5 代码 Bug 回流修复棒（优先热续接上一次干净退出的 orchestrator；无可用会话则去掉 --conversation 改用 --model gemini-4-carbon-high 冷接力）
+# 4) C5 代码 Bug 回流修复（优先热续接上一次干净退出的 orchestrator；无可用会话则去掉 --conversation 改用 --model gemini-4-carbon-high 冷接力）
 FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="l2-fix" \
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --conversation "<last_orch_conversation_id>" \
