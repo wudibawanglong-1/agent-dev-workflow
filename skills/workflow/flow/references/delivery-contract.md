@@ -78,14 +78,15 @@
 }
 ```
 
-- **`"none"` / `null` 显式禁能**：高优先级层中将某适配器设为 `"none"`（大小写不敏感）或 `null` 时，解析结果为 `null` 并记入 `disabled_capabilities`，对应阶段自动标记 `SKIPPED`，防止错误继承全局适配器。
-- **`"human_gate"`（或 `{"mode": "human_gate", ...}`）**：一等人工签收门禁（归入 `human_gate_capabilities`，如真机/手感/外部控制台签收），命中后输出核验清单并按 `BLOCKED` 停机，**绝不消耗代码修复配额**。
-- **`delivery_exit`**：默认 `"TESTING"`（需通过阶段 C 部署/终验并写 `提测日期`）；无远程测试环境目标（纯 SDK/本地库/CLI 或产包签收型客户端）可设为 `"VERIFIED"`，通过必跑门禁（阶段 A/B 及可选 C2 产包/人工签收）后以 `VERIFIED` 收口（`targets` 可记 `deploy=pkg:<hash>` 或 `na`），**不虚构 `提测日期`**。
-- **按需栈手册（禁止全量常驻主上下文）**：`profile_doc` 为 `references/profiles/` 下的相对路径（如 `java-microservice.md`），仅命中当前仓技术栈时按需读取：
+- **`"none"` / `null` 显式禁能与跨栈防串味**：
+  - 高优先级层中将某适配器设为 `"none"`（大小写不敏感）或 `null` 时，解析结果为 `null` 并记入 `disabled_capabilities`，对应阶段自动标记 `SKIPPED`。
+  - **跨栈隔离**：当 `stack` 为 `default` / `java-microservice`（含零配置且仓内存在 `pom.xml` / `build.gradle*` 自动识别的既有 Java 仓，自动补 `profile_doc="java-microservice.md"` 与 `test_paths=["src/test/**"]`）时，完整继承全局 `adapters`；当 `stack` 显式为非 Java 栈（如 `go-game-server`、`cpp-game-server`、`web`、`client`）时，默认**仅继承跨栈通用键**（`test_dir_root`、`review_loop_skill`、`qa_cases_skill`），自动阻断 Java 专属命令泄漏（确需全继承时显式设 `"inherit_global_adapters": true`）。
+- **`"human_gate"`（或 `{"mode": "human_gate", ...}`）**：一等人工签收门禁（归入 `human_gate_capabilities`，如真机/手感/外部控制台签收），命中后输出绑定精确产物锚点的核验清单并按 `BLOCKED` 停机，**绝不消耗代码修复配额**；重新产包后旧签收自动失效。
+- **`delivery_exit`**：默认 `"TESTING"`（需通过阶段 C 部署/终验并写 `提测日期`）；无远程测试环境目标（纯 SDK/本地库/CLI 或产包签收型客户端）可设为 `"VERIFIED"`，通过必跑门禁后以 `--status TESTING` + `--deploy-sha <pkg:<hash>|na>` 零扩表收口且**不传 `--set-test-date`**（绝不虚构 `提测日期`）。
+- **按需栈手册（禁止全量常驻主上下文）**：`profile_doc` 为 `references/profiles/` 下的相对路径（`flow_profile.py` 强校验文件存在且拒绝未知顶层键与不存在的 `--repo` 目录）：
   - [`profiles/java-microservice.md`](profiles/java-microservice.md) — Java 微服务（L0/L1 容器、`glab-mr`、`wait-rollout`、测试环境前置配置与 L2 终审细则）
   - [`profiles/game-server.md`](profiles/game-server.md) — Go / C++ 游戏服务端（`-race`/并发协议测试、ASan/UBSan、`shared-build-cache`/`serial` worktree）
   - [`profiles/client-and-fullstack.md`](profiles/client-and-fullstack.md) — Web/H5、游戏/端侧客户端与跨仓全栈（Preview/构建包、`human_gate`、两级交付与最早失效证据回流）
-- **可选 5 行 `交付要求`（Risk × Target）**：可在冻结 `impl.md` 或需求意图中简明声明风险等级、目标形态与显式豁免项；**未写时严格默认完整标准门禁，严禁静默降级**。
 
 ## 2. 飞书台账 10 列模型（8 核心列 + 2 业务日期，零新增列）
 
@@ -138,19 +139,28 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 
 下游技能无需感知 `/flow` 存在；`/flow` 仅在调用边界按统一概念契约收发上下文与证据：
 
-- **Inputs**：`deliverable_id`、`sources`（PRD / `impl_ref` / 可选 5 行 `交付要求`）、`targets`（repo/branch/锚点）、`constraints`（不可越界约束）、`artifacts`（如 `<test_dir_root>/<deliverable_id>/{context-pack.md,matrix.md}`）。
+- **Inputs**：`deliverable_id`、`sources`（PRD / `impl_ref`）、`targets`（repo/branch/锚点）、`constraints`（不可越界约束）、`artifacts`（如 `<test_dir_root>/<deliverable_id>/{context-pack.md,matrix.md}`）。
 - **Outputs（统一证据契约）**：`result`（`PASS | FAIL | FUSE | BLOCKED | SKIPPED`）、`target`（仓库/服务/端侧目标）、`subject`（被验证对象锚点：`feature_sha` / `verified_code_sha` / `deploy` 锚点 `<sha> | preview:<hash> | pkg:<hash> | na`）、`scope`（覆盖范围与跳过原因）、`evidence`（报告/产物路径或链接）、`code_changed`（审查/修复类布尔标记）及未闭项清单。
 
-**可插拔 4 动作 `deploy_test` 槽位**（兼容 `glab-mr` / GitLab API / CI CLI / `manual`，统一 CLI 接口；Java 微服务完整落地见 [`profiles/java-microservice.md`](profiles/java-microservice.md)）：
+**交付出口与证据判定表（唯一权威基准）**：
+
+| 场景 | 必须具备的有效证据 | 台账收口动作（零扩表） |
+|---|---|---|
+| 远程服务端（Java / Go / C++） | 代码→运行镜像/提交可追溯且单版本就绪 + 终验/门禁全 PASS | `--status TESTING` + `--deploy-sha <sha>` + `--set-test-date` |
+| Web / H5 Preview | 代码→构建资源 `preview:<hash>` 可追溯 + 关键路径 E2E PASS | `--status TESTING` + `--deploy-sha preview:<hash>` + `--set-test-date` |
+| 本地 SDK / CLI（`delivery_exit=VERIFIED`） | 当前 `HEAD` 全部必跑构测与本地验证 PASS | `--status TESTING` + `--deploy-sha na`（**禁写 `提测日期`**） |
+| 产包 + 人工真机（`VERIFIED` + `human_gate`） | 构建包 `pkg:<hash>` + 绑定该锚点的人工签收 PASS | `--status TESTING` + `--deploy-sha pkg:<hash>`（**禁写 `提测日期`**） |
+| 跨仓 / 全栈联动 | 全部参与仓各自证据有效 + 交付级联合 E2E PASS | 仅由外层统一落账（禁单仓提前改整行状态） |
+| 必需能力缺失 / 待签收 | 缺口原因与解除条件 | `--blocker-exec "..."` 保持 `BLOCKED`（不耗修复配额） |
+
+**可插拔 4 动作 `deploy_test` 槽位**（面向需要远程部署的后端服务，兼容 `glab-mr` / GitLab API / CI CLI / `manual`；Java 微服务 `rollout.json`/`verdict` 完整细节见 [`profiles/java-microservice.md`](profiles/java-microservice.md)）：
 
 | 子命令 | 契约要求 |
 |---|---|
 | `submit` | 白名单校验目标服务/任务（单批 ≤ 4）；硬锁定目标环境与分支为 `test`（**严禁构建个人特性分支、严禁任何 `prod`/`master` 目标，严禁将 `test` 反向合回特性分支**）；合并前快照旧版本基线、合入触发构建并落盘 `deploy_sha` 与追溯记录（鉴权失效 401 或合并冲突返回退出码 `2` 报 `BLOCKED`） |
 | `status` | 查询并返回当前部署/流水线或 MR 状态（仅过程观测，不作为发布完成凭证） |
-| `wait-rollout` | 按 `submission_id` 轮询直到全部目标满足：新版本生效且单版本无混跑、在线实例全 Ready、启动日志命中；输出兼容终审门禁 `verdict --deploy-state` 的 `<rollout.json>` |
-| `verify-rollout` | **单次核验部署版本判据**：支持全局或逐服务 `--expected-tag`；核验在线版本单版本全 Ready，并配合 `verdict` 校验 `verified_code_sha → deploy_sha` 祖先链与可追溯构建记录 |
-
-> **最终提测 / L2 放行判据（唯一事实源）**：远程交付目标须先通过 `wait-rollout` / `verify-rollout` 实证在线版本并生成 `<rollout.json>`，再完成终验并满足门禁 `verdict`（联动 `matrix_report_cmd --require-pass`、有非易失 `matrix.baseline.md` 时**必传 `--baseline-matrix`**、`--deploy-state <rollout.json>` 与 `--leak-scan <report.md>`）退出码 `0`、`UNKNOWN == 0` 且无基线降级/删行，方可认定 `PASS` 并落账 `TESTING`。
+| `wait-rollout` | 按 `submission_id` 轮询直到全部目标满足：新版本生效且单版本无混跑、在线实例全 Ready、启动日志命中且可追溯至本次 `deploy_sha`；输出 `<rollout.json>` |
+| `verify-rollout` | **单次核验部署版本判据**：支持全局或逐服务 `--expected-tag`；核验在线版本单版本全 Ready，并校验 `verified_code_sha → deploy_sha` 祖先链与可追溯构建记录 |
 
 > **可选 L1 未映射用例缺口补齐**：首轮本地集成测试后、门禁前若 `matrix.md` 仍有未映射的本地范围 `TC-*` 行，可追加一次定向补齐（补测绑定或标注客观 `BLOCKED`/`SKIPPED`）；**修改测试代码须重跑构测并 commit/push，刷新 `feature_sha` 后再进阶段 C**。
 
@@ -161,12 +171,13 @@ lark-cli docs +fetch --doc "<impl_url>" --doc-format markdown --as user
 `/flow deliver` 按阶段职责分段拉起干净子会话，防长链路超时或上下文爆仓：编码期自适应拆批与换窗由 `orchestrator` 决策，`<orch_dir>/STATE.md`（单仓 `/tmp/orch-<deliverable_id>/`，多仓 `/tmp/orch-<deliverable_id>-<repo>/`）为唯一交接契约；收尾期按外部证据（`feature`/`verified`/`deploy` 锚点与门禁报告）幂等短路：
 
 ```bash
-# 1) 编码阶段（orchestrator 强主控用 gemini-4-carbon-high；其下 coder/fixer 默认 gemini-4-neon-high）
+# 1) 编码阶段（orchestrator 强主控用 gemini-4-carbon-high；其下 coder/fixer 默认 gemini-4-neon-high；固定 --out-dir 便于提取 conversation_id）
 FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="code" \
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --model gemini-4-carbon-high \
   --mode accept-edits \
   --cwd "<repo_root>" \
+  --out-dir "<orch_dir>/relays/<relay_id>" \
   --prompt-file "<orch_dir>/relay-prompt.md"
 
 # 2) 阶段 A 整 diff 终审修复（默认 gemini-4-neon-high，按仓 Hook 配置或 --hook-files 启用门禁）
@@ -183,12 +194,14 @@ FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="verify" \
   --cwd "<repo_root>" \
   --prompt-file "<orch_dir>/tail-verify-prompt.md"
 
-# 4) C5 代码 Bug 回流修复（优先热续接上一次干净退出的 orchestrator；无可用会话则去掉 --conversation 改用 --model gemini-4-carbon-high 冷接力）
+# 4) C5 代码 Bug 回流修复（优先热续接上一次干净退出的 orchestrator 并显式锁主控模型；无可用会话则去掉 --conversation 冷接力）
 FLOW_DELIVERABLE_ID="<deliverable_id>" FLOW_STAGE="l2-fix" \
 ~/.agents/skills/agy/scripts/run_agy.sh \
   --conversation "<last_orch_conversation_id>" \
+  --model gemini-4-carbon-high \
   --mode accept-edits \
   --cwd "<repo_root>" \
+  --out-dir "<orch_dir>/relays/<relay_id>" \
   --prompt-file "<orch_dir>/l2-fix-prompt.md"
 ```
 

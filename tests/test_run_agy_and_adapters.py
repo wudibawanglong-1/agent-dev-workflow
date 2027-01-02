@@ -385,6 +385,76 @@ class TestRunAgyHardening(unittest.TestCase):
                 meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
                 self.assertEqual(meta["skip_java_hook"], expect_skip, name)
 
+    def test_conversation_resume_inherits_previous_model_and_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-run-agy-resume-model-") as td:
+            tmp = Path(td)
+            args_dump = tmp / "agy-args.txt"
+            _make_executable(
+                tmp / "agy",
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$@\" > {str(args_dump)!r}\n"
+                'printf \'%s\\n\' \'{"event":"init","conversation_id":"conv-carbon-1"}\'\n'
+                'printf \'%s\\n\' \'{"event":"result","result":{"conversation_id":"conv-carbon-1","status":"SUCCESS","response":"ok"}}\'\n'
+                "exit 0\n",
+            )
+            db_path = tmp / "metrics.sqlite"
+            env = self._base_env(tmp, db_path)
+
+            # 1) Initial orchestrator run with carbon model + accept-edits
+            p1 = subprocess.run(
+                [
+                    str(RUN_AGY),
+                    "--model", "gemini-4-carbon-high",
+                    "--mode", "accept-edits",
+                    "--cwd", str(tmp),
+                    "--out-dir", str(tmp / "out-1"),
+                ],
+                input="initial run",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+
+            # 2) Hot resume without --model or --mode must inherit gemini-4-carbon-high + accept-edits
+            p2 = subprocess.run(
+                [
+                    str(RUN_AGY),
+                    "--conversation", "conv-carbon-1",
+                    "--cwd", str(tmp),
+                    "--out-dir", str(tmp / "out-2"),
+                ],
+                input="resume without explicit model",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            resumed_args = args_dump.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(resumed_args[resumed_args.index("--model") + 1], "gemini-4-carbon-high")
+            self.assertEqual(resumed_args[resumed_args.index("--mode") + 1], "accept-edits")
+
+            # 3) Explicit --model overrides inherited model
+            p3 = subprocess.run(
+                [
+                    str(RUN_AGY),
+                    "--conversation", "conv-carbon-1",
+                    "--model", "gemini-4-neon-high",
+                    "--cwd", str(tmp),
+                    "--out-dir", str(tmp / "out-3"),
+                ],
+                input="resume with explicit override",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            override_args = args_dump.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(override_args[override_args.index("--model") + 1], "gemini-4-neon-high")
+
 
 class TestRunGptHardening(unittest.TestCase):
     def _base_env(self, mock_bin: Path, db_path: Path, ledger_path: Path) -> dict[str, str]:

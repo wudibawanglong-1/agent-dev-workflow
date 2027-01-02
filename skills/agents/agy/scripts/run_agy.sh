@@ -14,6 +14,7 @@ WORKTREE_BIN="${HOME}/.agents/skills/orchestrator/scripts/worktree.sh"
 STATS_BIN="${HOME}/.agents/skills/orchestrator/scripts/orch_stats.py"
 
 model="gemini-4-neon-high"
+model_explicit="0"
 mode="plan"
 mode_explicit="0"
 conversation_id=""
@@ -36,7 +37,7 @@ Usage: run_agy.sh [options] [--prompt-file <path>]
 If --prompt-file is omitted, prompt is read from stdin.
 
 Options:
-  --model <id>              Model ID (default: gemini-4-neon-high)
+  --model <id>              Model ID (default: inherited with --conversation, else gemini-4-neon-high)
   --mode <mode>             plan | accept-edits | auto (default: accept-edits with --worktree, inherited with --conversation, else plan)
   --conversation <id>       Resume an existing AGY conversation ID (cannot combine with --worktree)
   --cwd <dir>               Target working directory (default: current directory)
@@ -69,7 +70,7 @@ abspath() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --model) require_arg "$1" "$#"; model="$2"; shift 2 ;;
+    --model) require_arg "$1" "$#"; model="$2"; model_explicit="1"; shift 2 ;;
     --mode) require_arg "$1" "$#"; mode="$2"; mode_explicit="1"; shift 2 ;;
     --conversation) require_arg "$1" "$#"; conversation_id="$2"; shift 2 ;;
     --cwd) require_arg "$1" "$#"; cwd_dir="$2"; shift 2 ;;
@@ -226,14 +227,12 @@ if [[ -n "$worktree_name" ]]; then
   run_cwd="$worktree_dir"
 fi
 
-# Resolve default mode when --mode was not explicitly passed:
+# Resolve default mode and model when not explicitly passed:
 # - Creating a fresh --worktree is always for edits -> default accept-edits (prevents accidental read-only plan trap).
-# - Resuming --conversation inherits the last recorded mode from metrics DB if available, else stays safe plan.
-if [[ "$mode_explicit" == "0" ]]; then
-  if [[ -n "$worktree_name" ]]; then
-    mode="accept-edits"
-  elif [[ -n "$conversation_id" ]]; then
-    prev_mode="$(python3 - "$conversation_id" <<'PY' 2>/dev/null || true
+# - Resuming --conversation inherits the last recorded mode and model from metrics DB if available,
+#   preventing accidental model downgrade (e.g. carbon -> neon) during hot-resume.
+if [[ -n "$conversation_id" && ( "$mode_explicit" == "0" || "$model_explicit" == "0" ) ]]; then
+  prev_session="$(python3 - "$conversation_id" <<'PY' 2>/dev/null || true
 import os, sqlite3, sys
 from pathlib import Path
 env_db = os.environ.get("ORCH_METRICS_DB", "").strip()
@@ -243,18 +242,28 @@ if not env_db and not db.exists() and Path("/tmp/orch-metrics.sqlite").is_file()
 if db.is_file():
     conn = sqlite3.connect(str(db), timeout=2.0)
     row = conn.execute(
-        "SELECT effort_or_mode FROM runs WHERE runner='agy' AND session_id=? ORDER BY id DESC LIMIT 1",
+        "SELECT model, effort_or_mode FROM runs WHERE runner='agy' AND session_id=? ORDER BY id DESC LIMIT 1",
         (sys.argv[1],),
     ).fetchone()
     conn.close()
-    if row and row[0] in ("plan", "accept-edits", "auto"):
-        print(row[0])
+    if row:
+        m = (row[0] or "").strip()
+        md = row[1] if row[1] in ("plan", "accept-edits", "auto") else ""
+        print(f"{m}\t{md}")
 PY
 )"
-    if [[ -n "$prev_mode" ]]; then
+  if [[ -n "$prev_session" ]]; then
+    IFS=$'\t' read -r prev_model prev_mode <<<"$prev_session"
+    if [[ "$model_explicit" == "0" && -n "${prev_model:-}" ]]; then
+      model="$prev_model"
+    fi
+    if [[ "$mode_explicit" == "0" && -n "${prev_mode:-}" ]]; then
       mode="$prev_mode"
     fi
   fi
+fi
+if [[ "$mode_explicit" == "0" && -n "$worktree_name" ]]; then
+  mode="accept-edits"
 fi
 
 # Auto-skip repo/Java quality hook in plan (read-only) mode unless explicitly enabled.

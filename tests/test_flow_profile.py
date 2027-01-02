@@ -119,7 +119,8 @@ class TestFlowProfileResolution(unittest.TestCase):
         self.assertEqual(result["test_paths"], ["**/*_test.go"])
         self.assertEqual(result["delivery_exit"], "VERIFIED")
         self.assertEqual(result["adapters"]["l1_skill"], "$go-bot-load")
-        self.assertEqual(result["adapters"]["l2_skill"], "$java-l2")
+        # Non-Java stack must NOT silently inherit Java-specific l2_skill from global adapters
+        self.assertNotIn("l2_skill", result["adapters"])
         self.assertEqual(result["adapters"]["qa_cases_skill"], "$gen-test-case")
         self.assertIsNone(result["adapters"]["deploy_test_cmd"])
         self.assertEqual(result["disabled_capabilities"], ["deploy_test_cmd"])
@@ -127,6 +128,65 @@ class TestFlowProfileResolution(unittest.TestCase):
             [s["layer"] for s in result["sources"]],
             ["global_adapters", "repo_profile"],
         )
+
+    def test_legacy_java_repo_auto_detects_profile_and_non_java_blocks_leakage(self) -> None:
+        global_java_adapters = {
+            "test_dir_root": "/tmp/test-root",
+            "review_loop_skill": "review-loop",
+            "qa_cases_skill": "$gen-test-case",
+            "preflight_cmd": "/bin/java-preflight",
+            "context_pack_cmd": "/bin/java-context-pack",
+            "matrix_report_cmd": "/bin/java-matrix-report",
+            "deploy_test_cmd": "/bin/java-deploy-test",
+            "l1_skill": "$java-l1",
+            "l2_skill": "$java-l2",
+            "release_watch_skill": "java-watch",
+        }
+        self._write_json(self.cfg_path, {"schema_version": 1, "adapters": global_java_adapters})
+
+        # 1) Legacy zero-config Java repo (pom.xml) -> deterministic java-microservice profile + full adapters
+        java_repo = self.tmp / "legacy-java-svc"
+        java_repo.mkdir()
+        (java_repo / "pom.xml").write_text("<project/>", encoding="utf-8")
+        java_res = flow_profile.resolve_profile(repo=java_repo, config_path=str(self.cfg_path))
+        self.assertEqual(java_res["stack"], "java-microservice")
+        self.assertEqual(java_res["profile_doc"], "java-microservice.md")
+        self.assertEqual(java_res["test_paths"], ["src/test/**"])
+        self.assertEqual(java_res["adapters"], global_java_adapters)
+
+        # 2) Web repo over Java global feishu.json -> inherits ONLY cross-stack keys, zero Java leakage
+        web_repo = self.tmp / "web-h5"
+        web_repo.mkdir()
+        self._write_json(
+            web_repo / ".agent-flow.json",
+            {
+                "stack": "web",
+                "profile_doc": "client-and-fullstack.md",
+                "build_check": "pnpm build",
+                "adapters": {
+                    "l1_skill": "pnpm test --run",
+                    "deploy_test_cmd": "./scripts/deploy-preview.sh",
+                    "l2_skill": "pnpm exec playwright test",
+                },
+            },
+        )
+        web_res = flow_profile.resolve_profile(repo=web_repo, config_path=str(self.cfg_path))
+        self.assertEqual(web_res["adapters"]["test_dir_root"], "/tmp/test-root")
+        self.assertEqual(web_res["adapters"]["review_loop_skill"], "review-loop")
+        self.assertEqual(web_res["adapters"]["qa_cases_skill"], "$gen-test-case")
+        self.assertEqual(web_res["adapters"]["l1_skill"], "pnpm test --run")
+        for leaked_key in ("preflight_cmd", "context_pack_cmd", "matrix_report_cmd", "release_watch_skill"):
+            self.assertNotIn(leaked_key, web_res["adapters"])
+
+        # 3) Explicit opt-in inherit_global_adapters=true preserves all global adapters
+        opt_repo = self.tmp / "opt-in-svc"
+        opt_repo.mkdir()
+        self._write_json(
+            opt_repo / ".agent-flow.json",
+            {"stack": "go-game-server", "inherit_global_adapters": True},
+        )
+        opt_res = flow_profile.resolve_profile(repo=opt_repo, config_path=str(self.cfg_path))
+        self.assertEqual(opt_res["adapters"]["preflight_cmd"], "/bin/java-preflight")
 
     def test_repo_agent_flow_json_highest_priority_and_reenable(self) -> None:
         self._write_json(
@@ -325,6 +385,20 @@ class TestFlowProfileResolution(unittest.TestCase):
             flow_profile.resolve_profile(repo=self.repo)
 
         self._write_json(self.repo / ".agent-flow.json", {"adapters": ["not-a-dict"]})
+        with self.assertRaises(flow_profile.ProfileError):
+            flow_profile.resolve_profile(repo=self.repo)
+
+        # 5) Nonexistent repo directory -> fail-closed
+        with self.assertRaises(flow_profile.ProfileError):
+            flow_profile.resolve_profile(repo=self.tmp / "does-not-exist-repo")
+
+        # 6) Unknown top-level typo key (e.g. 'adapter' instead of 'adapters') -> fail-closed
+        self._write_json(self.repo / ".agent-flow.json", {"adapter": {"deploy_test_cmd": "none"}})
+        with self.assertRaises(flow_profile.ProfileError):
+            flow_profile.resolve_profile(repo=self.repo)
+
+        # 7) Nonexistent profile_doc file -> fail-closed
+        self._write_json(self.repo / ".agent-flow.json", {"profile_doc": "no-such-stack.md"})
         with self.assertRaises(flow_profile.ProfileError):
             flow_profile.resolve_profile(repo=self.repo)
 

@@ -44,7 +44,7 @@ C++ 游戏服：
   "test_paths": ["tests/**"],
   "delivery_exit": "TESTING",
   "adapters": {
-    "l1_skill": "ctest --test-dir build-asan -L wire,concurrency --output-on-failure",
+    "l1_skill": "ctest --test-dir build-asan -L '^(wire|concurrency)$' --no-tests=error --output-on-failure",
     "deploy_test_cmd": "./scripts/deploy-cpp-test.sh",
     "l2_skill": "./scripts/soak-and-bot-verify.sh --env test --duration 15m",
     "release_doc_skill": "none"
